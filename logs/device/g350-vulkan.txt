@@ -1,0 +1,138 @@
+
+-- OS and CPU --
+Linux RK3326 7.1.2 #1 SMP PREEMPT Tue Dec  1 20:43:45 UTC 2026 aarch64 GNU/Linux
+OS_NAME="ROCKNIX"
+OS_VERSION="20261201"
+OS_BUILD="official"
+GIT_ORGANIZATION="ROCKNIX"
+GIT_REPO="distribution"
+HOME_URL="https://rocknix.org"
+BUILD_ID="1f458414f03e0ae6ce946c742f1580d1421c93b8"
+BUILD_BRANCH="next"
+BUILD_DATE="Tue Dec  1 22:06:44 UTC 2026"
+HW_DEVICE="RK3326"
+HW_ARCH="aarch64"
+HW_CPU="Rockchip RK3326"
+DISTRO_DEVICE="RK3326"
+glibc 2.44
+Features	: fp asimd evtstrm aes pmull sha1 sha2 crc32 cpuid
+
+-- Memory and session --
+MemTotal:        1005204 kB
+MemAvailable:     617604 kB
+SwapTotal:             0 kB
+SwapFree:              0 kB
+Filesystem                Size      Used Available Use% Mounted on
+tmpfs                   490.8M    228.0K    490.6M   0% /dev/shm
+/dev/mmcblk1p2           56.0G     14.4G     41.6G  26% /storage
+XDG_RUNTIME_DIR=/run/0-runtime-dir
+WAYLAND_DISPLAY=wayland-1
+crw-rw-rw-    1 root     root       10, 259 Dec  7 05:45 /dev/mali0
+
+/dev/dri:
+total 0
+drwxr-xr-x    2 root     root            60 Dec  7 05:45 by-path
+crw-rw----    1 root     video     226,   0 Dec  7 05:45 card0
+
+-- Vulkan ICDs --
+/usr/share/vulkan/icd.d/mali.json
+VK_DRIVER_FILES=
+VK_ICD_FILENAMES=
+
+-- Vulkan devices and Wayland support --
+ERROR: [Loader Message] Code 0 : loader_get_json: Invalid JSON file /usr/share/vulkan/icd.d/panfrost_icd.aarch64.json.
+ERROR: [Loader Message] Code 0 : loader_get_json: Invalid JSON file /usr/share/vulkan/icd.d/panfrost_icd.armv8-a.lib32.json.
+Could not open module param file '/sys/module/bifrost_kbase/parameters/large_page_conf'
+arm_release_ver: g29p1-12eac0, rk_so_ver: 5
+'DISPLAY' environment variable not set... skipping surface info
+arm_release_ver: g29p1-12eac0, rk_so_ver: 5
+==========
+VULKANINFO
+==========
+
+Vulkan Instance Version: 1.4.359
+
+
+Instance Extensions: count = 16
+-------------------------------
+VK_EXT_debug_report                    : extension revision 10
+VK_EXT_debug_utils                     : extension revision 2
+VK_EXT_headless_surface                : extension revision 1
+VK_EXT_surface_maintenance1            : extension revision 1
+VK_KHR_device_group_creation           : extension revision 1
+VK_KHR_display                         : extension revision 23
+VK_KHR_external_fence_capabilities     : extension revision 1
+VK_KHR_external_memory_capabilities    : extension revision 1
+VK_KHR_external_semaphore_capabilities : extension revision 1
+VK_KHR_get_physical_device_properties2 : extension revision 2
+VK_KHR_get_surface_capabilities2       : extension revision 1
+VK_KHR_portability_enumeration         : extension revision 1
+VK_KHR_surface                         : extension revision 25
+VK_KHR_surface_maintenance1            : extension revision 1
+VK_KHR_wayland_surface                 : extension revision 6
+VK_LUNARG_direct_driver_loading        : extension revision 1
+
+Instance Layers: count = 3
+--------------------------
+VK_LAYER_MANGOHUD_overlay_aarch64  Vulkan Hud Overlay                    1.3.0    version 1
+VK_LAYER_RENDERDOC_Capture         Debugging capture layer for RenderDoc 1.4.324  version 44
+VK_LAYER_window_system_integration Window system integration layer       1.4.356  version 1
+
+Devices:
+========
+GPU0:
+	apiVersion         = 1.3.303
+	driverVersion      = 29.1.0
+	vendorID           = 0x13b5
+	deviceID           = 0x70930000
+	deviceType         = PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU
+	deviceName         = Mali-G31
+	driverID           = DRIVER_ID_ARM_PROPRIETARY
+	driverName         = Mali-G31
+	driverInfo         = v1.g29p1-12eac0.d033ab2a431b2d440b7c941a0e8e1ffa
+	conformanceVersion = 1.4.1.0
+	deviceUUID         = 00009370-0100-0000-0000-000000000000
+	driverUUID         = 5bf13f48-4f42-d4c4-80d3-7616824e4b4f
+
+-- Features and limits by device --
+ERROR: [Loader Message] Code 0 : loader_get_json: Invalid JSON file /usr/share/vulkan/icd.d/panfrost_icd.aarch64.json.
+ERROR: [Loader Message] Code 0 : loader_get_json: Invalid JSON file /usr/share/vulkan/icd.d/panfrost_icd.armv8-a.lib32.json.
+Could not open module param file '/sys/module/bifrost_kbase/parameters/large_page_conf'
+'DISPLAY' environment variable not set... skipping surface info
+	VK_KHR_wayland_surface                 : extension revision 6
+		VK_KHR_wayland_surface           : extension revision 6
+			VK_KHR_swapchain                           : extension revision 70
+			VK_KHR_swapchain_maintenance1              : extension revision 1
+			VK_KHR_swapchain_mutable_format            : extension revision 1
+GPU id : 0 (Mali-G31) [VK_KHR_wayland_surface]:
+	Surface type = VK_KHR_wayland_surface
+GPU0:
+	apiVersion        = 1.3.303 (4206895)
+	deviceType        = PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU
+	deviceName        = Mali-G31
+	maxUniformBufferRange                           = 65536
+	maxPerStageDescriptorSampledImages              = 256
+	maxDescriptorSetSampledImages                   = 1536
+	driverName                                           = Mali-G31
+	shaderSampledImageArrayNonUniformIndexingNative      = false
+	VK_KHR_swapchain                             : extension revision 70
+	VK_KHR_swapchain_maintenance1                : extension revision 1
+	VK_KHR_swapchain_mutable_format              : extension revision 1
+	VK_KHR_synchronization2                      : extension revision 1
+	geometryShader                          = true
+	sampleRateShading                       = true
+	samplerAnisotropy                       = true
+	textureCompressionETC2                  = true
+	textureCompressionASTC_LDR              = true
+	textureCompressionBC                    = false
+	shaderInt64                             = true
+	shaderInt16                             = true
+	sparseBinding                           = false
+	dynamicRenderingLocalRead = true
+	dynamicRenderingUnusedAttachments = true
+	descriptorIndexing                                 = false
+	shaderSampledImageArrayNonUniformIndexing          = false
+	descriptorBindingPartiallyBound                    = false
+	runtimeDescriptorArray                             = false
+	synchronization2                                   = true
+	dynamicRendering                                   = true

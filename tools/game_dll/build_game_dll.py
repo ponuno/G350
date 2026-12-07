@@ -84,10 +84,22 @@ def main():
                          "and librexruntime.so in LIB_DIR")
     ap.add_argument("--ios", action="store_true",
                     help="macOS host: build gtav_game.dylib for the iOS app (arm64-apple-ios17, A14+)")
+    ap.add_argument("--linux-aarch64", action="store_true",
+                    help="build gtav_game.so for GNU/Linux ARMv8-A (Cortex-A35)")
     a = ap.parse_args()
     android = a.android is not None
+    if a.linux_aarch64 and (android or a.ios):
+        ap.error("--linux-aarch64 cannot be combined with --android or --ios")
 
-    if android:
+    if a.linux_aarch64:
+        clang = find_tool(a.llvm_bin, ["clang++", "clang++-20", "clang++-19", "clang++.exe", "clang-19"])
+        lld = find_tool(a.llvm_bin, ["ld.lld", "ld.lld-20", "ld.lld-19", "lld", "lld-link.exe"])
+        cxxflags = [flag for flag in CXXFLAGS_LINUX
+                    if not flag.startswith(("--target=", "-march=", "-msse", "-fcf-protection="))]
+        cxxflags += ["--target=aarch64-linux-gnu", "-march=armv8-a", "-mtune=cortex-a35",
+                     "-mno-outline-atomics"]
+        ext = ".o"
+    elif android:
         clang = find_tool(a.llvm_bin, ["clang++", "clang-19", "clang++-19"])
         lld = find_tool(a.llvm_bin, ["ld.lld", "lld", "ld.lld-19"])
         cxxflags, ext = CXXFLAGS_ANDROID, ".o"
@@ -106,7 +118,7 @@ def main():
         clang = os.path.join(a.llvm_bin, "clang++.exe")
         lld = os.path.join(a.llvm_bin, "lld-link.exe")
         cxxflags, ext = CXXFLAGS, ".obj"
-    obj_dir = os.path.join(a.out, "obj")
+    obj_dir = os.path.join(a.out, "obj-linux-aarch64" if a.linux_aarch64 else "obj")
     os.makedirs(obj_dir, exist_ok=True)
 
     shutil.copy(os.path.join(FS, "gtav_pch.h"), os.path.join(a.generated, "gtav_pch.h"))
@@ -116,15 +128,16 @@ def main():
     sources = sorted(os.path.join(a.generated, f) for f in os.listdir(a.generated)
                      if f.startswith("gtav_recomp.") and f.endswith(".cpp"))
     sources += [os.path.join(a.generated, "gtav_init.cpp"), os.path.join(FS, "game_dll.cpp")]
-    if not MACOS and not android:
+    if not (MACOS or android or a.linux_aarch64):
         sources.append(os.path.join(FS, "fs_crt.cpp"))  # x86 memcpy & co.; arm64 takes the system's
     inc = ["-isystem", os.path.join(FS, "include"), "-I", a.generated]
-    if MACOS or android:
+    if MACOS or android or a.linux_aarch64:
         inc[2:2] = ["-isystem", a.simde or os.path.join(ROOT, "rexglue-sdk", "thirdparty", "simde")]
 
     def compile_one(src):
         obj = os.path.join(obj_dir, os.path.basename(src) + ext)
-        if os.path.exists(obj) and os.path.getmtime(obj) > os.path.getmtime(src):
+        # ARM Linux uses copied bridge headers and target flags. Rebuild on every invocation.
+        if not a.linux_aarch64 and os.path.exists(obj) and os.path.getmtime(obj) > os.path.getmtime(src):
             return obj, 0.0, ""
         t = time.time()
         # clang-19 is the one binary in the bundled LLVM; it acts as clang++ with --driver-mode.
@@ -159,7 +172,7 @@ def main():
         print(f"linked libgtav_game.so in {time.time() - t:.0f} s, total {time.time() - t0:.0f} s")
         return
 
-    if MACOS:
+    if MACOS and not a.linux_aarch64:
         rsp = os.path.join(a.out, "link.rsp")
         with open(rsp, "w") as f:
             f.write("\n".join(f'"{o}"' for o in objs))
@@ -183,12 +196,13 @@ def main():
         print(f"linked gtav_game.dylib in {time.time() - t:.0f} s, total {time.time() - t0:.0f} s")
         return
 
-    if LINUX:
+    if LINUX or a.linux_aarch64:
         rsp = os.path.join(a.out, "link.rsp")
         with open(rsp, "w") as f:
             f.write("\n".join(f'"{o}"' for o in objs))
         t = time.time()
-        subprocess.run([lld] + LDFLAGS_LINUX +
+        flavor = ["-flavor", "gnu"] if os.path.basename(lld) in ("lld", "lld-link.exe") else []
+        subprocess.run([lld] + flavor + LDFLAGS_LINUX +
                        [f"--version-script={os.path.join(a.interface, 'gtav_game.exports')}",
                         "-o", os.path.join(a.out, "gtav_game.so"), f"@{rsp}"], check=True)
         print(f"linked gtav_game.so in {time.time() - t:.0f} s, total {time.time() - t0:.0f} s")

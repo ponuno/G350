@@ -157,10 +157,21 @@ if(GTAV_GAME_DLL)
     else()
         find_program(GTAV_LLVM_NM NAMES llvm-nm llvm-nm-20 llvm-nm-19 REQUIRED)
         get_filename_component(GTAV_LLVM_BIN "${GTAV_LLVM_NM}" DIRECTORY)
+        set(GTAV_STUB_CC "${CMAKE_CXX_COMPILER}")
+        if(CMAKE_CXX_COMPILER_ARG1)
+            separate_arguments(GTAV_STUB_ARGS NATIVE_COMMAND "${CMAKE_CXX_COMPILER_ARG1}")
+            list(APPEND GTAV_STUB_CC ${GTAV_STUB_ARGS})
+        endif()
+        if(CMAKE_CXX_COMPILER_TARGET)
+            list(APPEND GTAV_STUB_CC "--target=${CMAKE_CXX_COMPILER_TARGET}")
+        endif()
+        if(CMAKE_CROSSCOMPILING AND CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND CMAKE_LINKER)
+            list(APPEND GTAV_STUB_CC "--ld-path=${CMAKE_LINKER}")
+        endif()
         add_custom_command(TARGET gtav PRE_LINK
             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../tools/game_dll/gen_interface.py
                     ${GTAV_LLVM_BIN} ${CMAKE_BINARY_DIR}/CMakeFiles/gtav.dir ${GTAV_INTERFACE_DIR}
-                    $<TARGET_FILE:rex::runtime> ${CMAKE_CXX_COMPILER}
+                    $<TARGET_FILE:rex::runtime> ${GTAV_STUB_CC}
             VERBATIM)
         target_link_options(gtav PRIVATE "LINKER:--dynamic-list=${GTAV_INTERFACE_DIR}/gtav_fast.dynlist"
                             "${GTAV_INTERFACE_DIR}/stub/gtav_game.so")
@@ -261,6 +272,11 @@ if(GTAV_NATIVE_VALIDATION)
     target_compile_definitions(plume PRIVATE VULKAN_VALIDATION_LAYER_ENABLED)
 endif()
 target_link_libraries(gtav PRIVATE plume)
+
+option(GTAV_FORCE_BC_DECODE "Decode guest BC textures on the CPU for GPUs without native BC support" OFF)
+if(GTAV_FORCE_BC_DECODE)
+    target_compile_definitions(gtav PRIVATE GTAV_FORCE_BC_DECODE=1)
+endif()
 
 # The texture decoder uses the SDK's Xenos texture helpers (TextureInfo, tiling), which live in
 # the xenos GPU plugin library.

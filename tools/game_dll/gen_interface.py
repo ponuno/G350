@@ -78,14 +78,11 @@ def write_linux(out_dir, hooks, imports, bridge, cc):
                      "{\n" + "".join(f"  {s};\n" for s in hooks + bridge) + "};\n")
     stub_dir = os.path.join(out_dir, "stub")
     os.makedirs(stub_dir, exist_ok=True)
-    asm = os.path.join(stub_dir, "gtav_game_stub.s")
+    source = os.path.join(stub_dir, "gtav_game_stub.c")
     stub = os.path.join(stub_dir, "gtav_game.so")
-    changed = write_if_changed(asm, "\t.text\n" + "".join(
-        f"\t.globl {s}\n\t.type {s},@function\n{s}:\n\tud2\n" for s in exports) +
-        "\t.section .note.GNU-stack,\"\",@progbits\n")
-    if changed or not os.path.exists(stub):
-        subprocess.run([cc, "-shared", "-nostdlib", "-Wl,-soname,gtav_game.so", asm, "-o", stub],
-                       check=True)
+    write_if_changed(source, "".join(f"void {s}(void) {{ __builtin_trap(); }}\n" for s in exports))
+    subprocess.run(cc + ["-x", "c", "-shared", "-fPIC", "-nostdlib", "-Wl,-soname,gtav_game.so",
+                         source, "-o", stub], check=True)
 
 
 def write_macos(out_dir, hooks, imports, bridge, cc):
@@ -159,7 +156,7 @@ def main():
     if linux:
         if len(sys.argv) < 6:
             sys.exit("gen_interface: Linux needs CC (the compiler that builds the stub library)")
-        write_linux(out_dir, hooks, imports, bridge, sys.argv[5])
+        write_linux(out_dir, hooks, imports, bridge, sys.argv[5:])
         print(f"gen_interface: {len(hooks)} hooks, {len(imports)} imports, {len(bridge)} bridge")
         return
     game_def = os.path.join(out_dir, "gtav_game.def")

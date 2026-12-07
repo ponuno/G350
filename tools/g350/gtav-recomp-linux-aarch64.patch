@@ -1,0 +1,163 @@
+diff --git a/gtav/CMakeLists.txt b/gtav/CMakeLists.txt
+--- a/gtav/CMakeLists.txt
++++ b/gtav/CMakeLists.txt
+@@ -157,10 +157,21 @@
+     else()
+         find_program(GTAV_LLVM_NM NAMES llvm-nm llvm-nm-20 llvm-nm-19 REQUIRED)
+         get_filename_component(GTAV_LLVM_BIN "${GTAV_LLVM_NM}" DIRECTORY)
++        set(GTAV_STUB_CC "${CMAKE_CXX_COMPILER}")
++        if(CMAKE_CXX_COMPILER_ARG1)
++            separate_arguments(GTAV_STUB_ARGS NATIVE_COMMAND "${CMAKE_CXX_COMPILER_ARG1}")
++            list(APPEND GTAV_STUB_CC ${GTAV_STUB_ARGS})
++        endif()
++        if(CMAKE_CXX_COMPILER_TARGET)
++            list(APPEND GTAV_STUB_CC "--target=${CMAKE_CXX_COMPILER_TARGET}")
++        endif()
++        if(CMAKE_CROSSCOMPILING AND CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND CMAKE_LINKER)
++            list(APPEND GTAV_STUB_CC "--ld-path=${CMAKE_LINKER}")
++        endif()
+         add_custom_command(TARGET gtav PRE_LINK
+             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../tools/game_dll/gen_interface.py
+                     ${GTAV_LLVM_BIN} ${CMAKE_BINARY_DIR}/CMakeFiles/gtav.dir ${GTAV_INTERFACE_DIR}
+-                    $<TARGET_FILE:rex::runtime> ${CMAKE_CXX_COMPILER}
++                    $<TARGET_FILE:rex::runtime> ${GTAV_STUB_CC}
+             VERBATIM)
+         target_link_options(gtav PRIVATE "LINKER:--dynamic-list=${GTAV_INTERFACE_DIR}/gtav_fast.dynlist"
+                             "${GTAV_INTERFACE_DIR}/stub/gtav_game.so")
+@@ -261,6 +272,11 @@
+     target_compile_definitions(plume PRIVATE VULKAN_VALIDATION_LAYER_ENABLED)
+ endif()
+ target_link_libraries(gtav PRIVATE plume)
++
++option(GTAV_FORCE_BC_DECODE "Decode guest BC textures on the CPU for GPUs without native BC support" OFF)
++if(GTAV_FORCE_BC_DECODE)
++    target_compile_definitions(gtav PRIVATE GTAV_FORCE_BC_DECODE=1)
++endif()
+ 
+ # The texture decoder uses the SDK's Xenos texture helpers (TextureInfo, tiling), which live in
+ # the xenos GPU plugin library.
+diff --git a/gtav/src/native/textures.cpp b/gtav/src/native/textures.cpp
+--- a/gtav/src/native/textures.cpp
++++ b/gtav/src/native/textures.cpp
+@@ -34,7 +34,7 @@
+ #if defined(__APPLE__)
+ #include <TargetConditionals.h>
+ #endif
+-#if defined(__APPLE__) && TARGET_OS_IPHONE
++#if defined(GTAV_FORCE_BC_DECODE) || (defined(__APPLE__) && TARGET_OS_IPHONE)
+ constexpr bool kDecodeBC = true;
+ #else
+ constexpr bool kDecodeBC = false;
+diff --git a/tools/game_dll/build_game_dll.py b/tools/game_dll/build_game_dll.py
+--- a/tools/game_dll/build_game_dll.py
++++ b/tools/game_dll/build_game_dll.py
+@@ -84,10 +84,22 @@
+                          "and librexruntime.so in LIB_DIR")
+     ap.add_argument("--ios", action="store_true",
+                     help="macOS host: build gtav_game.dylib for the iOS app (arm64-apple-ios17, A14+)")
++    ap.add_argument("--linux-aarch64", action="store_true",
++                    help="build gtav_game.so for GNU/Linux ARMv8-A (Cortex-A35)")
+     a = ap.parse_args()
+     android = a.android is not None
+-
+-    if android:
++    if a.linux_aarch64 and (android or a.ios):
++        ap.error("--linux-aarch64 cannot be combined with --android or --ios")
++
++    if a.linux_aarch64:
++        clang = find_tool(a.llvm_bin, ["clang++", "clang++-20", "clang++-19", "clang++.exe", "clang-19"])
++        lld = find_tool(a.llvm_bin, ["ld.lld", "ld.lld-20", "ld.lld-19", "lld", "lld-link.exe"])
++        cxxflags = [flag for flag in CXXFLAGS_LINUX
++                    if not flag.startswith(("--target=", "-march=", "-msse", "-fcf-protection="))]
++        cxxflags += ["--target=aarch64-linux-gnu", "-march=armv8-a", "-mtune=cortex-a35",
++                     "-mno-outline-atomics"]
++        ext = ".o"
++    elif android:
+         clang = find_tool(a.llvm_bin, ["clang++", "clang-19", "clang++-19"])
+         lld = find_tool(a.llvm_bin, ["ld.lld", "lld", "ld.lld-19"])
+         cxxflags, ext = CXXFLAGS_ANDROID, ".o"
+@@ -106,7 +118,7 @@
+         clang = os.path.join(a.llvm_bin, "clang++.exe")
+         lld = os.path.join(a.llvm_bin, "lld-link.exe")
+         cxxflags, ext = CXXFLAGS, ".obj"
+-    obj_dir = os.path.join(a.out, "obj")
++    obj_dir = os.path.join(a.out, "obj-linux-aarch64" if a.linux_aarch64 else "obj")
+     os.makedirs(obj_dir, exist_ok=True)
+ 
+     shutil.copy(os.path.join(FS, "gtav_pch.h"), os.path.join(a.generated, "gtav_pch.h"))
+@@ -116,15 +128,16 @@
+     sources = sorted(os.path.join(a.generated, f) for f in os.listdir(a.generated)
+                      if f.startswith("gtav_recomp.") and f.endswith(".cpp"))
+     sources += [os.path.join(a.generated, "gtav_init.cpp"), os.path.join(FS, "game_dll.cpp")]
+-    if not MACOS and not android:
++    if not (MACOS or android or a.linux_aarch64):
+         sources.append(os.path.join(FS, "fs_crt.cpp"))  # x86 memcpy & co.; arm64 takes the system's
+     inc = ["-isystem", os.path.join(FS, "include"), "-I", a.generated]
+-    if MACOS or android:
++    if MACOS or android or a.linux_aarch64:
+         inc[2:2] = ["-isystem", a.simde or os.path.join(ROOT, "rexglue-sdk", "thirdparty", "simde")]
+ 
+     def compile_one(src):
+         obj = os.path.join(obj_dir, os.path.basename(src) + ext)
+-        if os.path.exists(obj) and os.path.getmtime(obj) > os.path.getmtime(src):
++        # ARM Linux uses copied bridge headers and target flags. Rebuild on every invocation.
++        if not a.linux_aarch64 and os.path.exists(obj) and os.path.getmtime(obj) > os.path.getmtime(src):
+             return obj, 0.0, ""
+         t = time.time()
+         # clang-19 is the one binary in the bundled LLVM; it acts as clang++ with --driver-mode.
+@@ -159,7 +172,7 @@
+         print(f"linked libgtav_game.so in {time.time() - t:.0f} s, total {time.time() - t0:.0f} s")
+         return
+ 
+-    if MACOS:
++    if MACOS and not a.linux_aarch64:
+         rsp = os.path.join(a.out, "link.rsp")
+         with open(rsp, "w") as f:
+             f.write("\n".join(f'"{o}"' for o in objs))
+@@ -183,12 +196,13 @@
+         print(f"linked gtav_game.dylib in {time.time() - t:.0f} s, total {time.time() - t0:.0f} s")
+         return
+ 
+-    if LINUX:
++    if LINUX or a.linux_aarch64:
+         rsp = os.path.join(a.out, "link.rsp")
+         with open(rsp, "w") as f:
+             f.write("\n".join(f'"{o}"' for o in objs))
+         t = time.time()
+-        subprocess.run([lld] + LDFLAGS_LINUX +
++        flavor = ["-flavor", "gnu"] if os.path.basename(lld) in ("lld", "lld-link.exe") else []
++        subprocess.run([lld] + flavor + LDFLAGS_LINUX +
+                        [f"--version-script={os.path.join(a.interface, 'gtav_game.exports')}",
+                         "-o", os.path.join(a.out, "gtav_game.so"), f"@{rsp}"], check=True)
+         print(f"linked gtav_game.so in {time.time() - t:.0f} s, total {time.time() - t0:.0f} s")
+diff --git a/tools/game_dll/gen_interface.py b/tools/game_dll/gen_interface.py
+--- a/tools/game_dll/gen_interface.py
++++ b/tools/game_dll/gen_interface.py
+@@ -78,14 +78,11 @@
+                      "{\n" + "".join(f"  {s};\n" for s in hooks + bridge) + "};\n")
+     stub_dir = os.path.join(out_dir, "stub")
+     os.makedirs(stub_dir, exist_ok=True)
+-    asm = os.path.join(stub_dir, "gtav_game_stub.s")
++    source = os.path.join(stub_dir, "gtav_game_stub.c")
+     stub = os.path.join(stub_dir, "gtav_game.so")
+-    changed = write_if_changed(asm, "\t.text\n" + "".join(
+-        f"\t.globl {s}\n\t.type {s},@function\n{s}:\n\tud2\n" for s in exports) +
+-        "\t.section .note.GNU-stack,\"\",@progbits\n")
+-    if changed or not os.path.exists(stub):
+-        subprocess.run([cc, "-shared", "-nostdlib", "-Wl,-soname,gtav_game.so", asm, "-o", stub],
+-                       check=True)
++    write_if_changed(source, "".join(f"void {s}(void) {{ __builtin_trap(); }}\n" for s in exports))
++    subprocess.run(cc + ["-x", "c", "-shared", "-fPIC", "-nostdlib", "-Wl,-soname,gtav_game.so",
++                         source, "-o", stub], check=True)
+ 
+ 
+ def write_macos(out_dir, hooks, imports, bridge, cc):
+@@ -159,7 +156,7 @@
+     if linux:
+         if len(sys.argv) < 6:
+             sys.exit("gen_interface: Linux needs CC (the compiler that builds the stub library)")
+-        write_linux(out_dir, hooks, imports, bridge, sys.argv[5])
++        write_linux(out_dir, hooks, imports, bridge, sys.argv[5:])
+         print(f"gen_interface: {len(hooks)} hooks, {len(imports)} imports, {len(bridge)} bridge")
+         return
+     game_def = os.path.join(out_dir, "gtav_game.def")
