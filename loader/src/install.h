@@ -30,6 +30,10 @@ class InstallUi {
 // Disc 1 install partitions into home/data/user, each checked against `expected` (expected.txt).
 bool RunDataInstall(const std::filesystem::path& home, const std::filesystem::path& expected,
                     const InstallInputs& in, InstallUi& ui, std::wstring* error);
+// Game files copied from a PC install into home/data/{game,update,user} (Android, instead of the
+// discs): checks they are all there (sizes; the executable and patch hashed) and marks them installed.
+bool AdoptCopiedData(const std::filesystem::path& home, const std::filesystem::path& expected, InstallUi& ui,
+                     std::wstring* error);
 bool IsDataInstalled(const std::filesystem::path& home);
 // iPhone, on any desktop system: from the installed game, <home>/iphone/GTAV.ipa (the package's iOS
 // shell with gtav_game.dylib built for iOS and the shaders translated for it; no game files: the
@@ -40,6 +44,13 @@ bool RunIphoneBuild(const std::filesystem::path& root, const std::filesystem::pa
 // The Android build, from any desktop system: libgtav_game.so (aarch64 Android, against the APK's
 // libgtav_fast.so), the shaders for Adreno and expected.txt in <home>/android/gtav-android-pack.zip.
 // The APK (no game code) imports the pack and installs the game files from the discs itself.
+// Android app: build libgtav_game.so on the phone. kit = the APK's unpacked build kit (manifest,
+// partition seed, expected.txt, fs/ headers, android/{interface,include,clang}); tools = the APK's
+// native library folder (librexglue_exe.so, libclang_exe.so, liblld_exe.so, libgtav_fast.so,
+// librexruntime.so); home = holds data/game; build = scratch folder (app-private storage).
+bool RunAndroidOnDevice(const std::filesystem::path& kit, const std::filesystem::path& tools,
+                        const std::filesystem::path& home, const std::filesystem::path& build,
+                        const std::filesystem::path& out_lib, InstallUi& ui, std::wstring* error);
 bool RunAndroidBuild(const std::filesystem::path& root, const std::filesystem::path& home, InstallUi& ui,
                      std::wstring* error);
 

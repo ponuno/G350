@@ -1,6 +1,7 @@
 // gtav - guest physical page write tracking (see write_watch.h).
 
 #include "write_watch.h"
+#include "thread_name.h"
 
 #include <rex/cvar.h>
 #include <rex/kernel.h>
@@ -16,7 +17,19 @@
 #include <thread>
 #include <vector>
 
-#if defined(__linux__) && !defined(__ANDROID__)
+// GTAV_WW_FORCE_PAGEPROT (Linux test builds): use the Windows/Android page-protection watch.
+#if defined(__linux__) && !defined(__ANDROID__) && !defined(GTAV_WW_FORCE_PAGEPROT)
+#define GTAV_WW_UFFD 1
+#else
+#define GTAV_WW_UFFD 0
+#endif
+#if defined(_WIN32) || defined(__ANDROID__) || defined(GTAV_WW_FORCE_PAGEPROT)
+#define GTAV_WW_PAGEPROT 1
+#else
+#define GTAV_WW_PAGEPROT 0
+#endif
+
+#if GTAV_WW_UFFD
 #include <fcntl.h>
 #include <linux/fs.h>
 #include <linux/userfaultfd.h>
@@ -88,6 +101,10 @@ bool g_ready = false;
 uint64_t g_harvests = 0, g_found = 0;
 std::atomic<uint64_t> g_pages{0};
 double g_ms = 0;
+// Watch() and Pending() may be called by several recording threads at once (the render thread's
+// texture lookups, the record workers' vertex/index buffers): one at a time. Clean() only reads
+// atomics. Harvest() and Touch() stay with the render thread, between frames' recording.
+std::mutex g_watch_mutex;
 
 void Mark(uint32_t physical, uint64_t bytes, uint64_t epoch) {
   if (physical >= kPhysicalSize) return;
@@ -97,7 +114,7 @@ void Mark(uint32_t physical, uint64_t bytes, uint64_t epoch) {
   for (uint32_t p = first; p <= last; p++) g_page_epoch[p].store(epoch, std::memory_order_release);
 }
 
-#if defined(__linux__) && !defined(__ANDROID__)
+#if GTAV_WW_UFFD
 // The guest views that alias physical memory (SDK map_info): 64 KB, 16 MB and 4 KB page views of
 // all 512 MB, and the GPU writeback window over the first 16 MB.
 struct View {
@@ -207,7 +224,7 @@ bool ScanView(const View& v, uint64_t start, uint64_t end, bool protect, uint64_
   }
   return true;
 }
-#elif defined(_WIN32) || defined(__ANDROID__)
+#elif GTAV_WW_PAGEPROT
 // Windows has no userfaultfd, and GetWriteWatch does not work on the SDK's file-mapped guest views.
 // Android neither (kernel 5.10 has no async write-protect, and SELinux denies apps userfaultfd).
 // The SDK's own physical write watch does: EnablePhysicalMemoryAccessCallbacks makes the pages
@@ -258,7 +275,7 @@ bool Enabled() {
   return g_ready;
 }
 
-#if defined(__linux__) && !defined(__ANDROID__)
+#if GTAV_WW_UFFD
 namespace {
 // Unprotected pages of a view (written, or never protected): the runs of them copies were made
 // from are marked and protected again, each run in one call (PAGEMAP_SCAN reports what it
@@ -334,7 +351,7 @@ bool HarvestView(const View& v, uint64_t epoch) {
 }  // namespace
 #endif
 
-#if defined(__linux__) && !defined(__ANDROID__)
+#if GTAV_WW_UFFD
 namespace {
 void HarvestOne(uint32_t i, uint64_t epoch) {
   const View& v = g_views[i];
@@ -346,14 +363,18 @@ void HarvestOne(uint32_t i, uint64_t epoch) {
 }
 
 // The views are scanned in parallel (~1.2 ms a frame on the render thread alone): one helper
-// thread per view after the first, which the render thread scans itself.
+// thread per view. The render thread kicks them at the start of a frame and goes on recording;
+// the first Clean()/Pending() of the frame waits for them (Settle), so the scans overlap the frame
+// setup and the first draws' other work (11-15 profile: the scan of one view on the render thread
+// plus the wait were 6% of it).
 struct HarvestHelpers {
   std::atomic<uint32_t> generation{0}, done{0};
   std::atomic<uint64_t> epoch{0};
   std::vector<std::thread> threads;
   void Start() {
-    for (uint32_t i = 1; i < g_view_count; i++)
+    for (uint32_t i = 0; i < g_view_count; i++)
       threads.emplace_back([this, i] {
+        NameThread("gtav-harvest");
         uint32_t seen = 0;
         for (;;) {
           generation.wait(seen, std::memory_order_acquire);
@@ -365,30 +386,49 @@ struct HarvestHelpers {
       });
     for (auto& t : threads) t.detach();
   }
-  void Run(uint64_t e) {
+  void Run(uint64_t e) {  // kicks the helpers; Wait() blocks until every view is scanned
     done.store(0, std::memory_order_release);
     epoch.store(e, std::memory_order_release);
     generation.fetch_add(1, std::memory_order_acq_rel);
     generation.notify_all();
-    HarvestOne(0, e);
+  }
+  void Wait() {
     for (uint32_t d; (d = done.load(std::memory_order_acquire)) < threads.size();) done.wait(d);
   }
 };
 HarvestHelpers g_helpers;
 std::once_flag g_helpers_started;
+std::atomic<bool> g_harvest_pending{false};
+// Waits for the harvest Harvest() kicked, the first time a page epoch is consulted after it.
+void Settle() {
+  if (!g_harvest_pending.load(std::memory_order_acquire)) return;
+  static std::mutex mutex;  // the first lookups of a frame may come from several threads
+  std::lock_guard lock(mutex);
+  if (!g_harvest_pending.load(std::memory_order_acquire)) return;
+  auto start = std::chrono::steady_clock::now();
+  g_helpers.Wait();
+  g_harvest_pending.store(false, std::memory_order_release);
+  g_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+}
+}  // namespace
+#else
+namespace {
+inline void Settle() {}
 }  // namespace
 #endif
 
 void Harvest() {
   if (!Enabled()) return;
-#if defined(__linux__) && !defined(__ANDROID__)
+#if GTAV_WW_UFFD
   auto start = std::chrono::steady_clock::now();
   uint64_t epoch = g_epoch.fetch_add(1, std::memory_order_acq_rel) + 1;
   std::call_once(g_helpers_started, [] { g_helpers.Start(); });
+  Settle();  // (a previous frame's harvest nobody waited for)
   g_helpers.Run(epoch);
+  g_harvest_pending.store(true, std::memory_order_release);
   g_harvests++;
   g_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
-#elif defined(_WIN32) || defined(__ANDROID__)
+#elif GTAV_WW_PAGEPROT
   g_harvests++;  // writes are reported as they happen (OnWrite)
 #endif
 }
@@ -397,7 +437,9 @@ uint64_t Watch(uint32_t physical, uint32_t size) {
   if (!g_ready || !size) return 0;
   physical &= kPhysicalSize - 1;
   if (uint64_t(physical) + size > kPhysicalSize) return 0;
-#if defined(__linux__) && !defined(__ANDROID__)
+#if GTAV_WW_UFFD
+  Settle();  // the scans read g_interest and store page epochs: no new interest while they run
+  std::lock_guard lock(g_watch_mutex);
   // Pages no copy was made from yet are not protected: protect them in every view (before the
   // caller reads them). UFFDIO_WRITEPROTECT also covers pages without page tables yet.
   uint32_t first = physical >> kPageShift, last = (physical + size - 1) >> kPageShift;
@@ -428,8 +470,10 @@ uint64_t Watch(uint32_t physical, uint32_t size) {
     }
   }
   return g_epoch.load(std::memory_order_acquire);
-#elif defined(_WIN32) || defined(__ANDROID__)
+#elif GTAV_WW_PAGEPROT
   if (physical < kUnwatchedBelow) return 0;
+  // (Also so that a second thread finding a page armed can rely on it being protected already.)
+  std::lock_guard lock(g_watch_mutex);
   // The epoch is taken before arming: a write that faults after arming gets a later one.
   uint64_t epoch = g_epoch.load(std::memory_order_acquire);
   uint32_t first = physical >> kPageShift, last = (physical + size - 1) >> kPageShift;
@@ -451,10 +495,12 @@ uint64_t Watch(uint32_t physical, uint32_t size) {
 }
 
 bool Pending(uint32_t physical, uint32_t size) {
-#if defined(__linux__) && !defined(__ANDROID__)
+#if GTAV_WW_UFFD
   if (!g_ready || !size) return false;
+  Settle();
   physical &= kPhysicalSize - 1;
   auto* mem = REX_KERNEL_MEMORY();
+  std::lock_guard lock(g_watch_mutex);
   g_found = 0;
   for (uint32_t i = 0; i < g_view_count; i++) {
     const View& v = g_views[i];
@@ -466,7 +512,7 @@ bool Pending(uint32_t physical, uint32_t size) {
     ScanView(v, host + lo, host + hi, false, 0);
   }
   return g_found != 0;
-#elif defined(_WIN32) || defined(__ANDROID__)
+#elif GTAV_WW_PAGEPROT
   if (!g_ready || !size) return false;
   physical &= kPhysicalSize - 1;
   uint32_t first = physical >> kPageShift;
@@ -481,6 +527,7 @@ bool Pending(uint32_t physical, uint32_t size) {
 
 bool Clean(uint32_t physical, uint32_t size, uint64_t epoch) {
   if (!g_ready || !epoch || !size) return false;
+  Settle();
   physical &= kPhysicalSize - 1;
   if (uint64_t(physical) + size > kPhysicalSize) return false;
   uint32_t first = physical >> kPageShift, last = (physical + size - 1) >> kPageShift;
@@ -491,11 +538,12 @@ bool Clean(uint32_t physical, uint32_t size, uint64_t epoch) {
 
 void Touch(uint32_t physical, uint32_t size) {
   if (!g_ready || !size) return;
+  Settle();  // a running scan could overwrite the newer epoch stored here with its own
   Mark(physical & (kPhysicalSize - 1), size, g_epoch.fetch_add(1, std::memory_order_acq_rel) + 1);
 }
 
 Stats TakeStats() {
-#if defined(_WIN32) || defined(__ANDROID__)
+#if GTAV_WW_PAGEPROT
   Stats s{g_faults.exchange(0), g_pages.exchange(0), g_ms};
 #else
   Stats s{g_harvests, g_pages.exchange(0), g_ms};

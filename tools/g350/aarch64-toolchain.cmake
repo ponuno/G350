@@ -9,7 +9,10 @@ set(CMAKE_ASM_COMPILER clang-20)
 set(CMAKE_ASM_COMPILER_TARGET aarch64-linux-gnu)
 
 set(CMAKE_SYSROOT /opt/gtav-sysroot)
-set(CMAKE_FIND_ROOT_PATH /opt/gtav-sysroot /home/vasya/gtav-g350/rexglue-sdk/out/install/linux-arm64)
+# ReXGlue SDK the game links against. v0.6.0 needs SDK v0.10.0 + rexglue-sdk-gtav-linux.patch from
+# this tree (mnk context API, pad_remap); override with -DGTAV_SDK_PREFIX=...
+set(GTAV_SDK_PREFIX "/home/vasya/rexglue-v060/out/install/linux-arm64" CACHE PATH "ReXGlue SDK install prefix")
+set(CMAKE_FIND_ROOT_PATH /opt/gtav-sysroot ${GTAV_SDK_PREFIX})
 
 set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
 set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)

@@ -80,6 +80,26 @@ from them.
   recommended (Xbox or PlayStation through SDL; Windows: XInput). The keyboard works on Mac and Linux.
 - **For the phones** (optional): see [iPhone](#iphone) and [Android](#android).
 
+## Settings and controls
+
+- **Settings menu**: F1 (with keyboard and mouse), Esc (controller only), or RB + Back on a
+  controller. Fullscreen (also F11 / Alt+Enter), Resolution (up to 2560x1440, applies on the next
+  start), Language, frame rate limit, VSync, stereo mix and the renderer options.
+- **Keyboard and mouse**: GTA V PC's default keys, switching with what you do (on foot, driving,
+  flying, bicycle, submarine, parachute, pause menu). Mouse wheel and 1-9 select weapons, F5-F7
+  switch characters, Esc pauses. **Settings > Controls** remaps every action (primary and
+  secondary key), has PC's mouse options (invert, sensitivity per context) and remaps controller
+  buttons. Saved to `controls.ini`.
+- **First launch**: the game's shaders are translated on your computer while it loads ("Preparing
+  shaders" in the corner); later launches reuse them.
+
+## Reporting bugs
+
+Open the settings menu and press **Create bug report**: it saves one zip (`data/logs/gtav-bug-report-<date>.zip`)
+with the game log, crash info, your settings and system info, and opens its folder. If the game crashed, the next
+start makes one automatically and shows where it is. [Open an issue](https://github.com/andrewnakas/gtav-recomp/issues/new/choose)
+and drag the zip in. For a mission bug, a save from just before it helps too.
+
 ## Windows
 
 1. Download `gtav-recomp-windows-x64.zip`, unzip it somewhere with enough space, and run
@@ -101,6 +121,10 @@ get the setup window (redo setup, or **Build for iPhone** / **Build for Android*
 Later: the menu entry or `./gtav_launcher` starts the game. `./gtav_launcher --setup` (or the menu
 entry's "Run setup again") opens the setup window with the phone buttons. Logs: `data/logs`.
 
+**Steam Deck**: in desktop mode Steam keeps the Deck's controls on its desktop layout (trackpad =
+mouse), so the game sees no controller. Add `gtav_launcher` to Steam (*Add a Non-Steam Game*),
+start it from Steam (desktop or Game Mode) and pick the *Gamepad* controller layout.
+
 ## macOS
 
 1. Download `gtav-recomp-macos-arm64.zip`, unzip it, and move `GTAV.app` to Applications.
@@ -110,7 +134,7 @@ entry's "Run setup again") opens the setup window with the phone buttons. Logs: 
    `~/Library/Application Support/GTAV Recomp`), then press **Install**, then **Play**.
 
 Later: opening `GTAV.app` starts the game. Hold **Option** while opening it to get the setup window
-with **Build for iPhone** / **Build for Android**. Esc in game opens the settings menu.
+with **Build for iPhone** / **Build for Android**. F1 in game opens the settings menu.
 
 ## iPhone
 
@@ -119,8 +143,9 @@ sideloading tool that signs apps with your own Apple ID:
 [Sideloadly](https://sideloadly.io) (Windows, macOS) or [AltStore](https://altstore.io).
 A free Apple ID works, but the app has to be re-signed every 7 days.
 
-1. **Install and play the game on your computer first, for a while.** The phone gets the shaders your
-   computer has seen, so drive around and go inside some buildings.
+1. **Install the game on your computer and start it once, until you are in the world.** The phone
+   gets the shaders your computer has translated, and the game creates nearly all of them (~3,600)
+   while it loads; no need to drive around.
 2. **Build for iPhone.** Open the setup window (Windows: hold Shift starting the launcher; macOS:
    hold Option opening the app; Linux: `./gtav_launcher --setup`) and press **Build for iPhone**
    (or run the launcher with `--iphone`). It takes about 15-25 minutes and shows you
@@ -143,7 +168,7 @@ on the phone stay.
 Needs a recent **Snapdragon** phone (tested: Galaxy S23 FE, Snapdragon 8 Gen 1) with about 40 GB
 free during setup.
 
-1. **Install and play the game on your computer first, for a while** (as for iPhone).
+1. **Install the game on your computer and start it once, until you are in the world** (as for iPhone).
 2. **Build for Android** in the setup window (or `--android`). You get
    `android/gtav-android-pack.zip` (your game code + shaders) and `android/GTAV.apk` (the app; no
    game inside).
@@ -152,6 +177,12 @@ free during setup.
 4. **Install `GTAV.apk`** on the phone (allow installing apps from that source).
 5. **Open GTA V**, choose the pack and the three disc files, and press **Install**. It copies and
    checks about 16 GB, then starts. You can delete the disc images and the pack afterwards.
+
+**Short on space?** Copy the game files from your computer instead of the discs (about 16 GB free
+instead of 40): install `GTAV.apk` and open it once, then connect the phone by USB and copy the
+folders `game`, `update` and `user` from your game folder's `data` into the phone's
+`Android/data/com.gtavrecomp.app/files/data/`. In the app, choose only the pack and press
+**Install**: it checks the copied files instead of installing from discs.
 
 **Missing objects?** Copy the phone's `Android/data/com.gtavrecomp.app/files/shader_cache` folder to
 `android/shader_cache` in your game folder, press Build for Android again, and choose the new pack on

@@ -58,10 +58,14 @@ LICENSES = [
 FFMPEG_NOTICE_MACOS = FFMPEG_NOTICE.replace("rexruntimerd.dll", "librexruntime.dylib")
 
 # Libraries a shipped Mach-O may load: macOS's own, or ones in the package.
+# The Tracy profiler stays out of player builds (issue #18; the SDK option defaults off since
+# f7707d5): a runtime that still links libTracyClient.dylib fails check_macho below.
 PACKAGED_LIBS = {"@rpath/librexruntime.dylib", "@rpath/librexgpu-xenos.dylib",
-                 "@rpath/libTracyClient.dylib", "@rpath/libdxcompiler.dylib",
+                 "@rpath/libdxcompiler.dylib",
                  "@rpath/libvulkan.1.dylib", "@rpath/libMoltenVK.1.dylib",
+                 "@rpath/libusb-1.0.0.dylib",  # SDL: wired Xbox pads (build_libusb_macos.sh)
                  "@rpath/gtav_game.dylib"}  # gtav_game.dylib: built by the installer
+LIBUSB = SDK / "out" / "libusb" / "install"
 
 
 def copy(src, dst, exe=False):
@@ -177,7 +181,7 @@ def main():
         (BUILD / "gtav_fast", "gtav_fast", True),
         (sdk_install / "lib" / "librexruntime.dylib", "librexruntime.dylib", True),
         (sdk_install / "lib" / "librexgpu-xenos.dylib", "librexgpu-xenos.dylib", True),
-        (sdk_install / "lib" / "libTracyClient.dylib", "libTracyClient.dylib", True),
+        (LIBUSB / "lib" / "libusb-1.0.0.dylib", "libusb-1.0.0.dylib", True),  # LGPL-2.1, replaceable
         (sdk_install / "bin" / "rexglue", "rexglue", True),  # rpath @loader_path: librexruntime
         (sdk_install / "lib" / "libvulkan.1.dylib", "vulkan/lib/libvulkan.1.dylib", True),
         (sdk_install / "lib" / "libMoltenVK.dylib", "vulkan/lib/libMoltenVK.dylib", True),
@@ -191,6 +195,7 @@ def main():
         # Game library build inputs: our freestanding header, the hook list, the export lists.
         (FS / "gtav_pch.h", "tools/game_dll/fs/gtav_pch.h", False),
         (FS / "layout_check.h", "tools/game_dll/fs/layout_check.h", False),
+        (FS / "gprlr_inline.h", "tools/game_dll/fs/gprlr_inline.h", False),
         (FS / "game_dll.cpp", "tools/game_dll/fs/game_dll.cpp", False),
         (FS / "include" / "stdlib.h", "tools/game_dll/fs/include/stdlib.h", False),
         (FS / "include" / "malloc.h", "tools/game_dll/fs/include/malloc.h", False),
@@ -211,7 +216,7 @@ def main():
     thin(pkg / "tools/shaders/lib/libdxcompiler.dylib")
     # libvulkan finds MoltenVK through the ICD manifest next to it (as in the dev build tree).
     subprocess.run(["strip", "-S", "-x"] + [str(pkg / f) for f in
-                    ("gtav_fast", "librexruntime.dylib", "librexgpu-xenos.dylib", "libTracyClient.dylib",
+                    ("gtav_fast", "librexruntime.dylib", "librexgpu-xenos.dylib",
                      "rexglue", "tools/shaders/XenosRecomp")], check=True, capture_output=True)
 
     ios_dir = None
@@ -225,8 +230,7 @@ def main():
         # libgtav_fast.so / librexruntime.so to link against, interface lists and simde; built on Linux
         # by tools/android/make_shell.sh, copied as it is (same checks as make_release_linux.py).
         android = Path(a.android)
-        for f in ("GTAV.apk", "link/libgtav_fast.so", "link/librexruntime.so", "interface/gtav_game.exports",
-                  "interface/gtav_hooks.h", "include/simde/x86/sse4.1.h", "LICENSES/simde.txt"):
+        for f in ("GTAV.apk", "LICENSES/simde.txt", "LICENSES/LLVM.txt", "LICENSES/DirectXShaderCompiler.txt"):
             if not (android / f).is_file():
                 sys.exit(f"--android: missing {f}")
         shutil.copytree(android, pkg / "android")
@@ -254,6 +258,7 @@ def main():
     for p in ((SDK / "thirdparty" / "moltenvk"),):
         if lp := find_license(p):
             copy(lp, lic / "third_party" / "sdk-moltenvk.txt")
+    copy(LIBUSB / "COPYING", lic / "third_party" / "libusb.txt")
     (lic / "third_party" / "FFmpeg-NOTICE.txt").write_text(FFMPEG_NOTICE_MACOS)
     copy(REPO / "tools" / "release" / "README_MACOS.txt", out / "README.txt")
     shutil.copytree(lic, app / "Contents" / "Resources" / "LICENSES")

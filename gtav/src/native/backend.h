@@ -20,6 +20,7 @@ struct ImDrawData;
 namespace gtav::native {
 
 struct FramePacket;
+class DeferredCommandList;
 
 // Tree-orb diagnostic (backend.cpp DiagFor): F11 cycles the mode, logs/diag_mode sets it.
 void CycleDiagMode();
@@ -35,8 +36,10 @@ class Backend {
 
   // Records the frame into `list`. Returns the texture holding the guest front buffer (in
   // SHADER_READ layout) and its descriptor index, or nullptr when the frame has none yet.
+  // `stream`: `list` again when it is a DeferredCommandList whose replay thread may also finish
+  // the draws (--gtav_native_record_workers); the backend decides per frame whether it does.
   plume::RenderTexture* Execute(const FramePacket& frame, plume::RenderCommandList* list,
-                                uint32_t* front_descriptor);
+                                uint32_t* front_descriptor, DeferredCommandList* stream = nullptr);
 
   // Frames in flight: the renderer records frame N+1 while the GPU runs frame N. Everything a
   // frame leaves for after its fence (uploads, deferred frees, resolve writebacks) is kept per
@@ -59,6 +62,14 @@ class Backend {
     double shader_ms, pipeline_ms, texture_ms, resolve_ms;  // time in cache misses / resolves
   };
   FrameStats LastStats() const;
+  // Pipelines still to compile while the picture waits for them (the last complete frame is being
+  // repeated, or the start-up warm-up of the last runs' pipelines is going); 0: nothing to show.
+  uint32_t Preparing() const;
+  // Pipelines the warm-up compiled since the last call (for the pipeline cache save).
+  uint32_t TakeWarmCompiled();
+  // Times the next `frames` frames pass by pass (as --gtav_native_pass_gpu_times does) and logs the
+  // table once; the renderer calls it when the GPU frame becomes very slow (--gtav_native_slow_gpu_ms).
+  void SamplePassTimes(uint32_t frames);
 
   // One line per draw of the last executed frame, for the glitch inspector (--gtav_native_flicker_catch).
   struct DrawNote {

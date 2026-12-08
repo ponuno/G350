@@ -29,7 +29,6 @@ FILES = [
     (BUILD / "gtav_fast.exe", "gtav_fast.exe"),
     (BUILD / "rexruntimerd.dll", "rexruntimerd.dll"),
     (BUILD / "rexgpu-xenosrd.dll", "rexgpu-xenosrd.dll"),
-    (BUILD / "TracyClientrd.dll", "TracyClientrd.dll"),
     (SDK_BIN / "rexgluerd.exe", "rexgluerd.exe"),
     # Shader translation on the player's machine (shader_compiler.cpp). dxil.dll is not needed
     # for SPIR-V and stays out.
@@ -40,6 +39,7 @@ FILES = [
     # Game DLL build inputs: our freestanding header and CRT, the hook list, import lists.
     (REPO / "gtav" / "fs" / "gtav_pch.h", "tools/game_dll/fs/gtav_pch.h"),
     (REPO / "gtav" / "fs" / "layout_check.h", "tools/game_dll/fs/layout_check.h"),
+    (REPO / "gtav" / "fs" / "gprlr_inline.h", "tools/game_dll/fs/gprlr_inline.h"),
     (REPO / "gtav" / "fs" / "game_dll.cpp", "tools/game_dll/fs/game_dll.cpp"),
     (REPO / "gtav" / "fs" / "fs_crt.cpp", "tools/game_dll/fs/fs_crt.cpp"),
     (REPO / "gtav" / "fs" / "include" / "stdlib.h", "tools/game_dll/fs/include/stdlib.h"),
@@ -141,6 +141,12 @@ def main():
         shutil.rmtree(out)
     out.mkdir(parents=True, exist_ok=True)
 
+    # The Tracy profiler stays out of player builds (issue #18: antivirus flags TracyClientrd.dll,
+    # and its client opens a listening socket). Build the SDK with -DREXGLUE_ENABLE_TRACY=OFF, as
+    # the macOS, Linux and Android releases do.
+    for dll in (BUILD / "rexruntimerd.dll", BUILD / "rexgpu-xenosrd.dll", BUILD / "gtav_fast.exe"):
+        if dll.is_file() and b"TracyClient" in dll.read_bytes():
+            sys.exit(f"{dll.name} imports TracyClient: rebuild the SDK with -DREXGLUE_ENABLE_TRACY=OFF")
     for src, rel in FILES:
         copy(src, out / rel)
     # The Visual C++ runtime, app-local (Microsoft's redistributable files, deployed next to the
@@ -172,8 +178,7 @@ def main():
         # own libgtav_fast.so / librexruntime.so to link against, interface lists and simde; built
         # on Linux by tools/android/make_shell.sh, copied as it is.
         android = Path(a.android)
-        for f in ("GTAV.apk", "link/libgtav_fast.so", "link/librexruntime.so", "interface/gtav_game.exports",
-                  "interface/gtav_hooks.h", "include/simde/x86/sse4.1.h", "LICENSES/simde.txt"):
+        for f in ("GTAV.apk", "LICENSES/simde.txt", "LICENSES/LLVM.txt", "LICENSES/DirectXShaderCompiler.txt"):
             if not (android / f).is_file():
                 sys.exit(f"--android: missing {f}")
         shutil.copytree(android, out / "android")

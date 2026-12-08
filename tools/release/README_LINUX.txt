@@ -7,12 +7,13 @@ No Rockstar Games or Microsoft game code, data, shaders or title-update files ar
 
 Do not share what you build
 ---------------------------
-Everything this package makes from your discs is Rockstar Games' copyrighted work: the game
-folder (data/), the recompiled game library (gtav_game.*), the generated C++, the translated
-shaders (data/spirv, shader_cache), and the GTAV.ipa and Android pack made by "Build for iPhone"
-and "Build for Android". They are for your own devices only. Never upload, share or link them,
-and never add them to a fork or a release. The GPL license of this project covers its own code
-only; it gives no one the right to share Rockstar's. Rules for forks and downstream releases:
+Everything this package makes from your discs is Rockstar Games' copyrighted work: the game folder
+(data/), the recompiled game library (gtav_game.*), the generated C++, the translated shaders
+(data/spirv, shader_cache), and the GTAV.ipa made by "Build for iPhone", and the game files and
+game library the Android app makes on your phone. They are for your own devices only. Never upload,
+share or link them, and never add them to a fork or a release. The GPL license of this project
+covers its own code only; it gives no one the right to share Rockstar's. Rules for forks and
+downstream releases:
 https://github.com/andrewnakas/gtav-recomp#keeping-it-clean-rules-for-forks-and-downstream-releases
 
 What you need
@@ -57,8 +58,13 @@ your discs.
 
 Game options go after "--". On a laptop with two GPUs, pick the dedicated one with
   ./gtav_launcher -- --vulkan_device=1
-Esc in game opens the settings menu (quality presets, frame rate limit, VSync, FPS counter).
+F1 in game opens the settings menu (fullscreen, resolution, frame rate limit, VSync, controls,
+Create bug report); with a controller, RB + Back. Keyboard and mouse use GTA V PC's default keys.
 The game log is data/logs/gtav.log, the setup log data/logs/install.log.
+
+Steam Deck: in desktop mode Steam keeps the Deck's controls on its desktop layout (trackpad =
+mouse), so the game sees no controller. Add gtav_launcher to Steam (Add a Non-Steam Game), start it
+from Steam and pick the Gamepad controller layout.
 
 iPhone (experimental)
 ---------------------
@@ -79,29 +85,28 @@ here, run --iphone again (a few minutes) and reinstall GTAV.ipa; the game files 
 
 Android (experimental)
 ----------------------
-Play GTA V on an Android phone with a recent Snapdragon (tested: Galaxy S23 FE, Snapdragon 8 Gen 1)
-and about 40 GB free during setup. The app has no game in it: this PC builds your game code for
-the phone once (about 15-30 minutes), and the phone installs the game files from your discs.
-1. Set up and play the game here for a while first (the phone gets the shaders the PC has seen:
-   drive around, go indoors).
-2. Press "Build for Android" in the setup window (or run ./gtav_launcher --android). When it is
-   done, android/gtav-android-pack.zip is next to it.
-3. Install android/GTAV.apk on the phone (copy it over and open it; allow installing apps from
-   that source).
-4. Copy gtav-android-pack.zip, your Disc 1 ISO, Disc 2 ISO and the TU file to the phone (for
-   example its Download folder).
-5. Open GTA V on the phone, choose the four files and press Install. It copies and checks about
-   16 GB, then starts the game. Keep the app open while it installs. The disc images and the pack
-   can be deleted afterwards.
-Objects missing on the phone? Copy the phone's Android/data/com.gtavrecomp.app/files/shader_cache
-folder to android/shader_cache here, press "Build for Android" again (a few minutes) and choose the
-new pack on the phone (long-press the app icon, "Run setup again"); the game files stay. A newer GTAV.apk needs a new pack (the app says so).
-Known issues on Android: some cutscenes in the prologue play without their centre channel (lines
-of dialogue are missing); about 20-28 fps, lower once the phone gets hot; the touch controls are
-basic (a controller works better).
+Play GTA V on an Android phone: arm64, Android 11 or newer, Vulkan 1.1, Snapdragon 845 or newer
+(tested: Galaxy S23 FE). The app has no game in it. It sets the game up on the phone by itself,
+the way this package does here: it copies and checks your disc files, recompiles the game and
+compiles it on the phone. Nothing is built for Android on this computer any more.
+1. Copy android/GTAV.apk from this folder to the phone and open it there to install it
+   (allow installing apps from that source).
+2. Copy your Disc 1 ISO, Disc 2 ISO and the TU file to the phone (for example its Download
+   folder). Setup needs about 40 GB free; the disc images can be deleted afterwards.
+3. Open GTA V, choose the three files and press Install. Keep the phone plugged in: the build
+   takes about 15 minutes on the S23 FE, longer on slower phones. The game starts when it is
+   done; shaders are translated while you play, so the first minutes are slower.
+Already set up here? Open the app once, copy the game, update and user folders from data/ here to
+the phone's Android/data/com.gtavrecomp.app/files/data by USB and press Install without choosing
+anything: about 16 GB on the phone instead of about 40.
+Updating from 0.3.0: install the new GTAV.apk over the old app and press Install once; the game
+files and saves stay. The Android pack from the PC is no longer used.
+Known issues on Android: the phone heats up in sustained play and the frame rate drops with it
+(S23 FE: about 45-50 fps while cool, about 30 once hot); the touch controls are basic (a
+controller works better).
 
-Everything made from your files stays in this folder (data/, gtav_game.so, iphone/GTAV.ipa and
-android/gtav-android-pack.zip). Do not share any of it: it contains Rockstar Games' copyrighted
+Everything made from your files stays in this folder (data/, gtav_game.so and iphone/GTAV.ipa)
+and on your phone. Do not share any of it: it contains Rockstar Games' copyrighted
 work. (android/GTAV.apk as downloaded holds no game and is fine to share.)
 
 This project is free software under the GNU GPL, version 3 or later (LICENSES/gtav-recomp-GPL-3.0.txt).

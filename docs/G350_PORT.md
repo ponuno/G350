@@ -19,6 +19,41 @@ cleanly to tag `v0.5.0` (`24a19cc`): `gtav/src/native/textures.cpp` and
 `tools/game_dll/build_game_dll.py` changed upstream. The G350 worktree therefore stays on
 `2a76184` until those two hunks are rebased.
 
+## Merged with upstream v0.6.0-linux (branch `g350-v060`, worktree `/home/vasya/gtav-merge`)
+
+The port now sits on `v0.6.0-linux` (base `2a76184`), with the G350 changes re-applied on top:
+the set-4 ring path (`.img`/`.ssbo` markers, `SpirvSet4Kind`, texel/SSBO layouts), the 16-vertex-
+input limit and the stride-16 64 KB zero stream (Mali), `GTAV_NO_SHADER_PRELOAD`, whole-block
+constant swap, the 64 MB default thread stack, `GTAV_FORCE_BC_DECODE`, the texture size clamp and
+the own-window WSI/pump in `renderer.cpp`.
+
+v0.6.0 needs newer dependency *patches* than the ones on `2a76184` (the upstream tags ship them):
+
+| Tree | Revision | Patch (from this tree) | Installed to |
+|---|---|---|---|
+| `rexglue-sdk` | `f5337cdc` (v0.10.0) | `rexglue-sdk-gtav-linux.patch` (mnk context API, `pad_remap`, deferred-list hooks) | `/home/vasya/rexglue-v060/out/install/linux-arm64` |
+| `plume` | `0ce184b` | `plume-gtav.patch` (`resetAhead`, `trackedLayout`, `resolveBarriers`, ...) | `/home/vasya/plume-v060` (symlinked as `thirdparty/plume`) |
+| `XenosRecomp` | `990d03b` | `xenosrecomp-gtav.patch` | unchanged (`thirdparty/XenosRecomp`) |
+
+`tools/g350/aarch64-toolchain.cmake` now takes the SDK prefix from `GTAV_SDK_PREFIX` (default:
+the v0.6.0 install above). Build:
+
+```sh
+cmake -S /home/vasya/gtav-merge/gtav -B /home/vasya/gtav-merge/build-merge -G Ninja \
+  -DCMAKE_TOOLCHAIN_FILE=/home/vasya/gtav-merge/tools/g350/aarch64-toolchain.cmake \
+  -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS="-march=armv8-a -mtune=cortex-a35" \
+  -DCMAKE_C_FLAGS="-march=armv8-a -mtune=cortex-a35" \
+  -DCMAKE_PREFIX_PATH=/home/vasya/rexglue-v060/out/install/linux-arm64 \
+  -DGTAV_FORCE_BC_DECODE=ON -DGTAV_GAME_DLL=ON -DGTAV_LLVM_NM=/usr/bin/llvm-nm-20 \
+  -DGTAV_NATIVE_VALIDATION=OFF -DGTAV_XR_BIN=/home/vasya/gtav-g350/build/xenosrecomp/XenosRecomp/XenosRecomp \
+  -DREXGPU_XENOS=/home/vasya/rexglue-v060/out/install/linux-arm64/lib/librexgpu-xenos.so
+cmake --build /home/vasya/gtav-merge/build-merge -j 8
+```
+
+An older SDK (without the mnk context API) still builds: the PC keyboard/mouse support
+(`pc_controls.cpp`, `native/controls.cpp`, the vehicle fps switch) is then compiled out
+(`-DGTAV_NO_MNK_PC`, detected automatically; force with `-DGTAV_MNK_PC_CONTROLS=OFF`).
+
 ## Host build (WSL2 Ubuntu, clang 20, Ninja)
 
 The AArch64 sysroot is a copy of the ROCKNIX userspace with Debian trixie development

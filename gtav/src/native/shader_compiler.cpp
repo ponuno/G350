@@ -8,7 +8,10 @@
 // skipped renders a few hundred milliseconds later and the result persists for later runs.
 
 #include "shader_compiler.h"
+#include "../linux_threads.h"
 
+#include "constant_array_fix.h"
+#include "spirv_stamp.h"
 #include "paths.h"
 
 #include <rex/cvar.h>
@@ -16,6 +19,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
@@ -31,6 +35,20 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#endif
+#ifdef __ANDROID__
+// The phone translates its shaders itself, like the desktop: XenosRecomp and dxc come in the APK's
+// native library folder (the only place an app may execute files from), plus the Adreno fixes the
+// PC's Build for Android used to apply (uniform-buffer constants, no 64-bit integers).
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <cerrno>
+#include <iterator>
+#include <spawn.h>
+#include <sys/resource.h>
+#include <sys/wait.h>
+#include "adreno_shader_fix.h"
+extern char** environ;
 #endif
 #if defined(__APPLE__)
 #include <TargetConditionals.h>
@@ -61,6 +79,9 @@ std::condition_variable g_cv;
 std::deque<std::string> g_queue;  // shader names ("ps_<HASH>")
 std::unordered_set<std::string> g_seen;
 std::unordered_set<std::string> g_present;  // .spv on disk: found at intake or compiled since
+std::unordered_set<std::string> g_failed_names;
+std::condition_variable g_done_cv;  // a compile finished (WaitForShader)
+std::atomic<uint32_t> g_pending{0};  // in intake, queued or compiling
 std::atomic<uint32_t> g_ok{0}, g_failed{0};
 bool g_started = false;
 // New shaders arrive on game threads (the D3D create hooks). The disk checks and the container
@@ -74,7 +95,29 @@ std::deque<Intake> g_intake;
 std::condition_variable g_intake_cv;
 bool g_intake_started = false;
 
+#ifdef __ANDROID__
+// The folder this library was loaded from (the APK's native library folder).
+fs::path ToolsDir() {
+  Dl_info info{};
+  if (dladdr(reinterpret_cast<void*>(&CompileGeneration), &info) && info.dli_fname)
+    return fs::path(info.dli_fname).parent_path();
+  return {};
+}
+fs::path XenosRecompPath() { return ToolsDir() / "libxenosrecomp_exe.so"; }
+fs::path DxcPath() { return ToolsDir() / "libdxc_exe.so"; }
+// Written by the setup screen from the APK's kit (XenosRecomp's header with the Adreno edits).
+fs::path ShaderCommonPath() { return ExeDir() / "tools" / "shader_common.h"; }
+#else
 fs::path ToolsDir() { return ExeDir() / "tools"; }
+#ifdef _WIN32
+fs::path XenosRecompPath() { return ToolsDir() / "XenosRecomp.exe"; }
+fs::path DxcPath() { return ToolsDir() / "dxc.exe"; }
+#else
+fs::path XenosRecompPath() { return ToolsDir() / "XenosRecomp"; }
+fs::path DxcPath() { return ToolsDir() / "dxc"; }
+#endif
+fs::path ShaderCommonPath() { return ToolsDir() / "shader_common.h"; }
+#endif
 fs::path SpirvDirPath() {
   const std::string& dir = REXCVAR_GET(gtav_native_spirv_dir);
   return dir.empty() ? fs::path(DefaultSpirvDir()) : fs::path(dir);
@@ -108,29 +151,81 @@ bool Run(const std::vector<std::string>& args) {
 #elif defined(__APPLE__) && TARGET_OS_IPHONE
   (void)args;
   return false;
+#elif defined(__ANDROID__)
+  std::vector<char*> argv;
+  for (const auto& a : args) argv.push_back(const_cast<char*>(a.c_str()));
+  argv.push_back(nullptr);
+  posix_spawn_file_actions_t fa;
+  posix_spawn_file_actions_init(&fa);
+  posix_spawn_file_actions_addopen(&fa, 1, "/dev/null", O_WRONLY, 0);
+  posix_spawn_file_actions_adddup2(&fa, 1, 2);
+  // The tools' shared libraries (libdxcompiler.so) are next to them, in the APK's library folder.
+  std::vector<std::string> env_s;
+  for (char** e = environ; *e; ++e)
+    if (std::strncmp(*e, "LD_LIBRARY_PATH=", 16) != 0) env_s.push_back(*e);
+  env_s.push_back("LD_LIBRARY_PATH=" + ToolsDir().string());
+  std::vector<char*> envp;
+  for (std::string& e : env_s) envp.push_back(e.data());
+  envp.push_back(nullptr);
+  pid_t pid = -1;
+  int err = posix_spawn(&pid, argv[0], &fa, nullptr, argv.data(), envp.data());
+  posix_spawn_file_actions_destroy(&fa);
+  if (err != 0) return false;
+  setpriority(PRIO_PROCESS, id_t(pid), 5);  // below the game's threads
+  int st = 0;
+  while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {
+  }
+  return WIFEXITED(st) && WEXITSTATUS(st) == 0;
 #else
-  std::string cmd;
+  std::string cmd = "nice -n 5 ";  // below the game's threads, like BELOW_NORMAL on Windows
+  if (const char* cpus = gtav::linux_threads::BackgroundCpuList(); cpus && *cpus) cmd += std::string("taskset -c ") + cpus + " ";
   for (const auto& a : args) cmd += "'" + a + "' ";
   cmd += ">/dev/null 2>&1";
   return std::system(cmd.c_str()) == 0;
 #endif
 }
 
+// The sun passes' constant arrays (constant_array_fix.h), fixed in the HLSL file before DXC.
+bool WidenConstantArraysInFile(const fs::path& hlsl) {
+  std::ifstream in(hlsl);
+  std::stringstream ss;
+  ss << in.rdbuf();
+  in.close();
+  std::string text = ss.str();
+  if (!gtav::native::WidenConstantArrays(text)) return false;
+  std::ofstream(hlsl, std::ios::trunc) << text;
+  return true;
+}
+
 // HLSL -> <spirv>/<name>.spv with the same DXC arguments as the offline census.
 bool CompileHlsl(const fs::path& hlsl, const std::string& name, bool pixel) {
-  const fs::path tools = ToolsDir(), spirv = SpirvDirPath();
+  if (WidenConstantArraysInFile(hlsl)) REXLOG_INFO("[native] shader {}: constant array accessors widened", name);
+  const fs::path spirv = SpirvDirPath();
   const fs::path tmp = spirv / (name + ".spv.tmp"), out = spirv / (name + ".spv");
-#ifdef _WIN32
-  const fs::path dxc = tools / "dxc.exe";
-#else
-  const fs::path dxc = tools / "dxc";
-#endif
+  const fs::path dxc = DxcPath();
   std::vector<std::string> args = {dxc.string(), "-T", pixel ? "ps_6_0" : "vs_6_0", "-HV", "2021",
                                    "-all-resources-bound", "-spirv", "-fvk-use-dx-layout",
                                    "-Wno-ignored-attributes", "-Qstrip_debug"};
   if (!pixel) args.push_back("-fvk-invert-y");
   args.insert(args.end(), {"-Fo", tmp.string(), hlsl.string()});
   if (!Run(args)) return false;
+#ifdef __ANDROID__
+  {
+    // No shaderInt64 on Adreno (Vulkan 1.1): 64-bit integers -> uvec2.
+    std::ifstream f(tmp, std::ios::binary);
+    std::string bytes((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    f.close();
+    std::vector<uint32_t> words(bytes.size() / 4);
+    if (!words.empty()) std::memcpy(words.data(), bytes.data(), words.size() * 4);
+    std::string err;
+    if (words.empty() || !gtav::adreno::LowerInt64(words, &err)) {
+      REXLOG_WARN("[native] shader {}: lower_int64: {}", name, err);
+      return false;
+    }
+    std::ofstream(tmp, std::ios::binary | std::ios::trunc)
+        .write(reinterpret_cast<const char*>(words.data()), std::streamsize(words.size() * 4));
+  }
+#endif
   // Vertex shaders with computed-index fetches need the raw streams (see Backend::Shader).
   if (!pixel) {
     std::ifstream f(hlsl);
@@ -209,16 +304,26 @@ bool CompileVariants(const std::string& name, const fs::path& hlsl) {
 }
 
 bool Compile(const std::string& name) {
-  const fs::path tools = ToolsDir(), cache = CacheDir();
+  const fs::path cache = CacheDir();
   const bool pixel = name.rfind("ps_", 0) == 0;
   const fs::path bin = cache / (name + ".bin"), hlsl = cache / (name + ".hlsl");
-#ifdef _WIN32
-  const fs::path xr = tools / "XenosRecomp.exe";
-#else
-  const fs::path xr = tools / "XenosRecomp";
-#endif
-  if (!Run({xr.string(), bin.string(), hlsl.string(), (tools / "shader_common.h").string()}) || !fs::exists(hlsl))
+  if (!Run({XenosRecompPath().string(), bin.string(), hlsl.string(), ShaderCommonPath().string()}) ||
+      !fs::exists(hlsl))
     return false;
+#ifdef __ANDROID__
+  {
+    // Every shader's constants from uniform buffers (the Adreno path, as the PC pack made them).
+    std::ifstream f(hlsl, std::ios::binary);
+    std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    f.close();
+    std::string err;
+    if (!gtav::adreno::UboConstants(text, &err)) {
+      REXLOG_WARN("[native] shader {}: ubo constants: {}", name, err);
+      return false;
+    }
+    std::ofstream(hlsl, std::ios::binary | std::ios::trunc) << text;
+  }
+#endif
   // Variants first: the backend retries every missing shader once the base .spv appears.
   if (!CompileVariants(name, hlsl)) return false;
   return CompileHlsl(hlsl, name, pixel);
@@ -233,11 +338,14 @@ void Worker() {
       name = std::move(g_queue.front());
       g_queue.pop_front();
     }
-    if (Compile(name)) {
-      {
-        std::lock_guard lock(g_mutex);
-        g_present.insert(name);
-      }
+    const bool ok = Compile(name);
+    {
+      std::lock_guard lock(g_mutex);
+      (ok ? g_present : g_failed_names).insert(name);
+      g_pending.fetch_sub(1, std::memory_order_relaxed);
+    }
+    g_done_cv.notify_all();
+    if (ok) {
       g_generation.fetch_add(1, std::memory_order_release);
       uint32_t n = g_ok.fetch_add(1) + 1;
       if (n <= 5 || n % 50 == 0) REXLOG_INFO("[native] compiled {} new shaders (latest {})", n, name);
@@ -255,7 +363,9 @@ void Enqueue(const std::string& name) {
     // Low-priority workers: two were enough to catch up after a streaming burst with the
     // precompiled set; a first run with no SPIR-V compiles every shader the game creates, so
     // machines with more cores get more (a third of them).
-    int workers = std::max(2, int(std::thread::hardware_concurrency()) / 3);
+    // A first launch compiles all ~3,600 while the game boots and draws wait for them: half the
+    // threads (a Steam Deck's 2 workers at a third took minutes).
+    int workers = std::max(2, int(std::thread::hardware_concurrency()) / 2);
     for (int i = 0; i < workers; i++) std::thread(Worker).detach();
   }
   g_queue.push_back(name);
@@ -266,12 +376,75 @@ void Enqueue(const std::string& name) {
 
 uint64_t CompileGeneration() { return g_generation.load(std::memory_order_acquire); }
 
+uint32_t PendingShaders() { return g_pending.load(std::memory_order_relaxed); }
+
+namespace {
+std::unordered_set<std::string> g_missing_at_draw;  // g_mutex
+}
+
+void NoteMissingAtDraw(const std::string& name) {
+  std::lock_guard lock(g_mutex);
+  if (!g_present.count(name)) g_missing_at_draw.insert(name);
+}
+
+ShaderStats GetShaderStats() {
+  ShaderStats s;
+  std::lock_guard lock(g_mutex);
+  s.created = uint32_t(g_seen.size());
+  for (const auto& name : g_seen)
+    if (g_present.count(name)) s.ready++;
+  s.compiled_this_run = g_ok.load();
+  s.pending = g_pending.load();
+  std::error_code ec;
+  s.can_compile = REXCVAR_GET(gtav_native_compile) && fs::exists(DxcPath(), ec);
+  s.failed.assign(g_failed_names.begin(), g_failed_names.end());
+  for (const auto& name : g_missing_at_draw)
+    if (!g_present.count(name)) s.missing_at_draw.push_back(name);
+  std::sort(s.failed.begin(), s.failed.end());
+  std::sort(s.missing_at_draw.begin(), s.missing_at_draw.end());
+  return s;
+}
+
+bool WaitForShader(const std::string& name, int timeout_ms) {
+  std::unique_lock lock(g_mutex);
+  if (g_present.count(name)) return true;
+  if (!g_seen.count(name) || g_failed_names.count(name)) return false;
+  // Queued behind others: compile it next.
+  if (auto it = std::find(g_queue.begin(), g_queue.end(), name); it != g_queue.end() && it != g_queue.begin()) {
+    g_queue.erase(it);
+    g_queue.push_front(name);
+  }
+  const auto start = std::chrono::steady_clock::now();
+  const bool done = g_done_cv.wait_for(lock, std::chrono::milliseconds(timeout_ms), [&] {
+    return g_present.count(name) || g_failed_names.count(name);
+  });
+  const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+  static uint32_t logged = 0;
+  if (ms > 50 && logged++ < 20) REXLOG_INFO("[native] waited {:.0f} ms for shader {} to compile", ms, name);
+  return done && g_present.count(name);
+}
+
 bool ShaderOnDisk(const std::string& name) {
   std::lock_guard lock(g_mutex);
   return g_present.count(name) != 0;
 }
 
+// Once, before the first shader is translated or the backend reads the folder: the game creates
+// (and this file translates) its first shaders before the renderer's backend starts, so a check
+// in the backend alone deleted fresh SPIR-V that g_present already listed (draws then missing).
+void PrepareSpirvDir() {
+  static std::once_flag once;
+  std::call_once(once, [] {
+    // Only where shaders are translated here: a precompiled set (iPhone) comes with its own app.
+    if (!REXCVAR_GET(gtav_native_compile)) return;
+    if (RefreshSpirvDir(SpirvDirPath()))
+      REXLOG_INFO("[native] shaders from an older translation removed: they are translated again on use ({})",
+                  kSpirvStamp);
+  });
+}
+
 static void IntakeWorker() {
+  PrepareSpirvDir();
   for (;;) {
     Intake item;
     {
@@ -284,8 +457,12 @@ static void IntakeWorker() {
     // A fresh install starts with an empty (or no) SPIR-V dir: every shader is compiled here.
     fs::create_directories(SpirvDirPath(), ec);
     if (fs::exists(SpirvDirPath() / (item.name + ".spv"), ec) && VariantsOnDisk(item.name)) {
-      std::lock_guard lock(g_mutex);
-      g_present.insert(item.name);
+      {
+        std::lock_guard lock(g_mutex);
+        g_present.insert(item.name);
+        g_pending.fetch_sub(1, std::memory_order_relaxed);
+      }
+      g_done_cv.notify_all();
       continue;
     }
     fs::create_directories(CacheDir(), ec);
@@ -296,15 +473,26 @@ static void IntakeWorker() {
         std::fclose(f);
       }
     }
-    if (REXCVAR_GET(gtav_native_compile)) Enqueue(item.name);
+    if (REXCVAR_GET(gtav_native_compile)) {
+      Enqueue(item.name);
+    } else {
+      {
+        std::lock_guard lock(g_mutex);
+        g_failed_names.insert(item.name);  // saved for later, nothing to wait for
+        g_pending.fetch_sub(1, std::memory_order_relaxed);
+      }
+      g_done_cv.notify_all();
+    }
   }
 }
+
 
 void OnShaderCreated(const uint8_t* container, size_t size, uint64_t hash, bool pixel) {
   if (!REXCVAR_GET(gtav_native_compile) && !REXCVAR_GET(gtav_native_save_missing_shaders)) return;
   std::string name = fmt::format("{}_{:016X}", pixel ? "ps" : "vs", hash);
   std::lock_guard lock(g_mutex);
   if (!g_seen.insert(name).second) return;
+  g_pending.fetch_add(1, std::memory_order_relaxed);
   if (!g_intake_started) {
     g_intake_started = true;
     std::thread(IntakeWorker).detach();
