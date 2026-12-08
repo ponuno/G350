@@ -6,7 +6,7 @@
 #extension GL_EXT_nonuniform_qualifier : require
 #extension GL_EXT_samplerless_texture_functions : require
 layout(local_size_x = 8, local_size_y = 8) in;
-layout(set = 0, binding = 0) uniform texture2D g_Textures[];
+layout(set = 0, binding = 0) uniform texture2D g_Textures[64];
 layout(set = 1, binding = 0) uniform writeonly image2D g_Dest[];
 layout(push_constant) uniform Push {
     uint Source;        // texture heap index of the source
@@ -34,8 +34,8 @@ uint Float32To7e3(float f) {
 void main() {
     uvec2 id = gl_GlobalInvocationID.xy;
     if (id.x >= g_Push.Size.x || id.y >= g_Push.Size.y) return;
-    vec4 v = texelFetch(g_Textures[nonuniformEXT(g_Push.Source)], g_Push.SourceOrigin + ivec2(id), 0) * g_Push.Scale;
+    vec4 v = texelFetch(g_Textures[(g_Push.Source)], g_Push.SourceOrigin + ivec2(id), 0) * g_Push.Scale;
     if (g_Push.Mode == 1u)
         v = vec4(Float32To7e3(v.r) / 1023.0, Float32To7e3(v.g) / 1023.0, Float32To7e3(v.b) / 1023.0, clamp(v.a, 0.0, 1.0));
-    imageStore(g_Dest[nonuniformEXT(g_Push.Dest)], g_Push.DestOrigin + ivec2(id), v);
+    imageStore(g_Dest[(g_Push.Dest)], g_Push.DestOrigin + ivec2(id), v);
 }

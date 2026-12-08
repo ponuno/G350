@@ -24,6 +24,28 @@
 #include <rex/logging.h>
 #include <fmt/ranges.h>
 
+#if defined(__linux__)
+#include <execinfo.h>
+#include <signal.h>
+#include <unistd.h>
+namespace {
+void GtavCrashHandler(int sig) {
+  void* frames[64];
+  int count = backtrace(frames, 64);
+  const char header[] = "\n[gtav_fast] CRASH SIGNAL\n";
+  (void)!write(STDERR_FILENO, header, sizeof(header) - 1);
+  backtrace_symbols_fd(frames, count, STDERR_FILENO);
+  signal(sig, SIG_DFL);
+  raise(sig);
+}
+__attribute__((constructor)) void GtavInstallCrashHandler() {
+  signal(SIGSEGV, GtavCrashHandler);
+  signal(SIGABRT, GtavCrashHandler);
+  signal(SIGBUS, GtavCrashHandler);
+}
+}  // namespace
+#endif
+
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
@@ -151,12 +173,10 @@ constexpr uint32_t kSwapchainBuffers = 5;
 #else
 constexpr uint32_t kSwapchainBuffers = 3;
 #endif
-// Android swap chains offer RGBA8 (not BGRA8) on most GPUs (Adreno, Mali).
-#ifdef __ANDROID__
+// Android swap chains offer RGBA8 (not BGRA8) on most GPUs (Adreno, Mali). The Mali blob used
+// here also fails to create a graphics pipeline rendering into B8G8R8A8_UNORM, so use RGBA8
+// everywhere; the Wayland compositor advertises both.
 constexpr plume::RenderFormat kSwapchainFormat = plume::RenderFormat::R8G8B8A8_UNORM;
-#else
-constexpr plume::RenderFormat kSwapchainFormat = plume::RenderFormat::B8G8R8A8_UNORM;
-#endif
 
 class Renderer {
  public:
@@ -461,16 +481,9 @@ class Renderer {
     SDL_RunOnMainThread(
         [](void* self) {
           auto* r = static_cast<Renderer*>(self);
-          // --gtav_native=on: the emulated GPU presents nothing, so its window is hidden and
-          // this one becomes the game window.
+          // --gtav_native=on: the emulated GPU presents nothing; the native renderer reuses that
+          // window as the game window.
           bool on = REXCVAR_GET(gtav_native) == "on";
-          if (on) {
-            int count = 0;
-            if (SDL_Window** windows = SDL_GetWindows(&count)) {
-              for (int i = 0; i < count; i++) SDL_HideWindow(windows[i]);
-              SDL_free(windows);
-            }
-          }
 #ifdef __ANDROID__
           // Android has one window (SDLActivity's surface): reuse the SDK's if it made one.
           {
@@ -502,9 +515,29 @@ class Renderer {
             }
           }
 #else
-          r->window_ = SDL_CreateWindow(on ? "GTA V" : "GTA V - native renderer (shadow)", 1280, 720,
-                                        SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE |
-                                            (REXCVAR_GET(gtav_native_hidden) ? SDL_WINDOW_HIDDEN : 0));
+          // Own window: SDL creates the wl_surface for a Vulkan window up front; reusing the SDK's
+          // window gives plume no surface to present to.
+          if (!r->window_) {
+            r->window_ = SDL_CreateWindow(on ? "GTA V" : "GTA V - native renderer (shadow)", 640, 480,
+                                          SDL_WINDOW_VULKAN |
+                                              (REXCVAR_GET(gtav_native_hidden) ? SDL_WINDOW_HIDDEN : 0));
+          }
+          if (r->window_) {
+            SDL_ShowWindow(r->window_);
+            SDL_RaiseWindow(r->window_);
+            // Let SDL process the compositor's xdg_surface.configure (the window is otherwise never
+            // mapped, even though the WSI layer commits buffers to its surface).
+            for (int i = 0; i < 100; i++) {
+              SDL_PumpEvents();
+              SDL_Delay(10);
+            }
+            int ww = 0, wh = 0;
+            SDL_GetWindowSize(r->window_, &ww, &wh);
+            REXLOG_INFO("[native] window: {}x{} flags={:#x} sdl_driver={}", ww, wh, SDL_GetWindowFlags(r->window_),
+                        SDL_GetCurrentVideoDriver() ? SDL_GetCurrentVideoDriver() : "?");
+          } else {
+            REXLOG_ERROR("[native] SDL_CreateWindow failed: {}", SDL_GetError());
+          }
 #endif
 #ifdef __APPLE__
           // Plume's Vulkan backend (MoltenVK) on macOS takes the NSWindow and a CAMetalLayer.
@@ -587,6 +620,9 @@ class Renderer {
                   caps.bufferDeviceAddress, caps.presentWait);
     }
     queue_cmd_ = device_->createCommandQueue(plume::RenderCommandListType::DIRECT);
+    // Give the compositor time to deliver the dma-buf format feedback for the new window before the
+    // WSI layer needs it: an empty feedback list fails the first swapchain creation.
+    SDL_Delay(500);
     // Init steps are logged: a cold first boot after a rebuild sometimes never got past here.
     REXLOG_INFO("[native] init: queue created, creating the swap chain");
     swapchain_ = queue_cmd_->createSwapChain(
@@ -1249,7 +1285,12 @@ class Renderer {
       const plume::RenderCommandList* l = lists;
       queue_cmd_->executeCommandLists(&l, 1, &w, 1, &sg, 1, fence);
       std::lock_guard lock(present_mutex_);
-      swapchain_->present(image, &sg, 1);
+      bool presented = swapchain_->present(image, &sg, 1);
+      static std::atomic<uint32_t> present_log{0};
+      uint32_t n = present_log.fetch_add(1, std::memory_order_relaxed);
+      if (n < 12 || (!presented && n < 64)) {
+        REXLOG_INFO("[native] present image {} result {} (#{})", image, presented, n);
+      }
     });
     auto submit_end = std::chrono::steady_clock::now();
     auto present_end = submit_end;
@@ -1645,4 +1686,9 @@ FramePacket TakeSpare() { return g_renderer.TakeSpare(); }
 #else
 #define GTAV_EXPORT __attribute__((visibility("default")))  // exported by the link options
 #endif
-extern "C" GTAV_EXPORT void rex_skip_rendering_swap(uint64_t) { gtav::native::g_renderer.WaitForGuestSwap(); }
+extern "C" GTAV_EXPORT void rex_skip_rendering_swap(uint64_t swap_index) {
+  static uint64_t entries = 0;
+  if (entries < 8) REXLOG_INFO("[native] rex_skip_rendering_swap enter {}", swap_index);
+  gtav::native::g_renderer.WaitForGuestSwap();
+  if (entries++ < 8) REXLOG_INFO("[native] rex_skip_rendering_swap return {}", swap_index);
+}

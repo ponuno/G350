@@ -33,6 +33,9 @@
 #if defined(__APPLE__)
 #include <pthread/qos.h>
 #endif
+#if defined(__linux__)
+#include <pthread.h>
+#endif
 #include <atomic>
 #include <condition_variable>
 #include <deque>
@@ -43,6 +46,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <string>
 #include <unordered_map>
@@ -58,6 +62,64 @@
 #else
 #define GTAV_MOBILE 0
 #endif
+// Constants from uniform buffers (set 4) instead of device-address loads: the shader_common path
+// Android uses, also selectable on other platforms where the driver rejects PhysicalStorageBuffer
+// shaders (the Mali-G31 blob here). Off if the env var is unset.
+static bool UseUboConstants() {
+  static const bool on = GTAV_MOBILE || std::getenv("GTAV_UBO_CONSTANTS") != nullptr;
+  return on;
+}
+
+// What the module declares at set 4 binding 0: 0 none, 1 storage buffer (SSBO), 2 2D storage image,
+// 3 texel buffer (Dim=Buffer image, sampled). The census shaders mostly use one of these.
+static int SpirvSet4Kind(const uint8_t* data, size_t size) {
+  if (!data || size < 20) return 0;
+  const uint32_t* w = reinterpret_cast<const uint32_t*>(data);
+  const size_t n = size / 4;
+  if (w[0] != 0x07230203) return 0;
+  std::unordered_map<uint32_t, uint32_t> type_of_var, ptr_to, set_of, ptr_class;
+  size_t i = 5;
+  while (i < n) {
+    const uint32_t op = w[i] & 0xFFFF, count = w[i] >> 16;
+    if (count == 0) break;
+    switch (op) {
+      case 59:  // OpVariable: result type, result id, storage class
+        if (i + 2 < n) type_of_var[w[i + 2]] = w[i + 1];
+        break;
+      case 32:  // OpTypePointer: result id, storage class, type
+        if (i + 3 < n) ptr_to[w[i + 1]] = w[i + 3], ptr_class[w[i + 1]] = w[i + 2];
+        break;
+      case 71:  // OpDecorate: target, decoration, ...
+        if (i + 3 < n && w[i + 2] == 34) set_of[w[i + 1]] = w[i + 3];  // DescriptorSet
+        break;
+      default: break;
+    }
+    i += count;
+  }
+  for (const auto& [id, set] : set_of) {
+    if (set != 4) continue;
+    auto v = type_of_var.find(id);
+    if (v == type_of_var.end()) continue;
+    auto p = ptr_to.find(v->second);
+    if (p == ptr_to.end()) continue;
+    const uint32_t pointee = p->second;
+    size_t j = 5;
+    while (j < n) {
+      const uint32_t op2 = w[j] & 0xFFFF, c2 = w[j] >> 16;
+      if (c2 == 0) break;
+      if (w[j + 1] == pointee) {
+        if (op2 == 25) {  // OpTypeImage: ... dim (5), ... sampled (7), format (8)
+          const uint32_t dim = w[j + 3], sampled = w[j + 7];
+          return (dim == 5 /*Buffer*/ && sampled == 1) ? 3 : 2;
+        }
+        if (op2 == 30 || op2 == 28 || op2 == 29) return 1;  // struct / array = storage buffer
+        break;
+      }
+      j += c2;
+    }
+  }
+  return 0;
+}
 #ifdef __ANDROID__
 #include <sched.h>
 #include <unistd.h>
@@ -165,6 +227,9 @@ REXCVAR_DEFINE_BOOL(gtav_native_rect_gs, false, "GTAV", "Native renderer: expand
 REXCVAR_DEFINE_BOOL(gtav_native_rect_gs, true, "GTAV", "Native renderer: expand rect lists with a geometry shader (else on the CPU)");
 #endif
 REXCVAR_DEFINE_STRING(gtav_native_skip_vs, "", "GTAV", "Diagnostic: drop draws with these vertex shader hashes");
+
+REXCVAR_DEFINE_STRING(gtav_native_skip_pipelines, "", "GTAV",
+                     "Diagnostic: skip pipeline hashes (comma-separated 16-digit hex) that crash the shader compiler");
 REXCVAR_DEFINE_BOOL(gtav_native_slot_targets, false, "GTAV",
                     "Native renderer: separate render targets per frame in flight (frames overlap on the GPU)");
 REXCVAR_DEFINE_BOOL(gtav_native_defer_writebacks, true, "GTAV",
@@ -317,8 +382,10 @@ uint32_t DiagFor(uint64_t vs_hash, uint64_t ps_hash) {
   return picked ? mode : kDiagOff;
 }
 
-constexpr uint32_t kTextureDescriptors = 32768;
-constexpr uint32_t kSamplerDescriptors = 1024;
+// Mali-G31 (and mobile GPUs in general) allows at most 256 sampled images per shader stage, so the
+// bindless texture heap is capped at 128 slots (and 32 samplers) instead of the desktop 32768/1024.
+constexpr uint32_t kTextureDescriptors = 64;
+constexpr uint32_t kSamplerDescriptors = 32;
 // kOverflow: where a resource goes when the heap is full even after evicting (never sampled on
 // purpose; it used to land on kNull2D, so every "no texture" slot showed the newest texture).
 constexpr uint32_t kNull2D = 0, kNull3D = 1, kNullCube = 2, kOverflow = 3, kFirstTextureDescriptor = 4;
@@ -335,6 +402,8 @@ constexpr uint32_t kSharedConstantsSize = 1792;  // see shader_common.h + xenosr
 // Indirect vertex fetch records (vfetchIndirect): 32 bytes per input location from byte 768.
 constexpr uint32_t kIndirectFetchRecords = 768;
 constexpr uint32_t kDummyStream = 15;  // vertex slot feeding zeros to inputs a declaration lacks
+constexpr uint32_t kDummyStride = 16;  // its stride (Mali faults on 0) and the zero stream's element size
+constexpr uint64_t kZeroStreamBytes = 64u << 10;
 
 uint32_t be32(const uint8_t* p) { return uint32_t(p[0]) << 24 | p[1] << 16 | p[2] << 8 | p[3]; }
 
@@ -1330,6 +1399,8 @@ struct UploadRing {
   std::vector<Chunk> chunks;
   size_t chunk = 0;
   uint64_t offset = 0;
+  uint64_t max_used = 0;       // bytes written in the current frame (highest chunk offset)
+  uint64_t last_max_used = 0;  // the previous frame's, so the ring texture copy can stay small
 
   UploadAllocation Allocate(uint64_t size, uint64_t alignment = 256) {
     offset = (offset + alignment - 1) & ~(alignment - 1);
@@ -1338,13 +1409,17 @@ struct UploadRing {
       offset = 0;
     }
     if (size > kUploadChunk) size = kUploadChunk;  // callers keep allocations far below this
+    if (offset + size > max_used) max_used = offset + size;
     while (chunks.size() <= chunk) {
       Chunk c;
       c.buffer = device->createBuffer(RenderBufferDesc::UploadBuffer(
           kUploadChunk, RenderBufferFlag::CONSTANT | RenderBufferFlag::VERTEX | RenderBufferFlag::INDEX |
-                            RenderBufferFlag::DEVICE_ADDRESSABLE));
+                            RenderBufferFlag::STORAGE | RenderBufferFlag::DEVICE_ADDRESSABLE |
+                            RenderBufferFlag::FORMATTED));
       c.cpu = static_cast<uint8_t*>(c.buffer->map());
       c.gpu = c.buffer->getDeviceAddress();
+      if (chunks.empty())
+        REXLOG_INFO("[native] upload ring chunk {} at host device address 0x{:X}", chunks.size(), c.gpu);
       chunks.push_back(std::move(c));
     }
     auto& c = chunks[chunk];
@@ -1356,6 +1431,8 @@ struct UploadRing {
   void Reset() {
     chunk = 0;
     offset = 0;
+    last_max_used = max_used;
+    max_used = 0;
   }
 };
 
@@ -1591,7 +1668,27 @@ struct Backend::Impl {
   RenderDevice* device = nullptr;
   std::unique_ptr<RenderDescriptorSet> texture_set, sampler_set;
   std::unique_ptr<RenderPipelineLayout> layout;
-#if GTAV_MOBILE
+  std::unique_ptr<RenderPipelineLayout> layout_ssbo;  // set 4 = the upload chunk as a storage buffer
+  std::unique_ptr<RenderPipelineLayout> layout_texel;  // set 4 = the upload chunk as a texel buffer
+  std::map<const RenderBuffer*, std::unique_ptr<RenderBufferFormattedView>> ring_texel_views;
+  std::map<const RenderBuffer*, std::unique_ptr<RenderDescriptorSet>> ring_texel_sets;
+  RenderDescriptorSet* RingTexelSet(const RenderBuffer* chunk) {
+    if (!chunk) return nullptr;
+    auto it = ring_texel_sets.find(chunk);
+    if (it != ring_texel_sets.end()) return it->second.get();
+    auto view = const_cast<RenderBuffer*>(chunk)->createBufferFormattedView(RenderFormat::R32_UINT);
+    if (!view)
+      REXLOG_WARN("[native] texel: R32_UINT formatted view for chunk {} failed (is the buffer FORMATTED?)",
+                  fmt::ptr(chunk));
+    RenderDescriptorSetBuilder b;
+    b.begin();
+    b.addFormattedBuffer(0, 1);
+    b.end();
+    auto s = b.create(device);
+    if (s && view) s->setBuffer(0, chunk, kUploadChunk, nullptr, view.get());
+    ring_texel_views[chunk] = std::move(view);
+    return (ring_texel_sets[chunk] = std::move(s)).get();
+  }
   // Constant uniform-buffer sets (layout set 4), one per combination of upload-ring buffers the
   // three constant blocks of a draw live in (almost always one chunk).
   static constexpr uint32_t kConstantSet = 4;
@@ -1602,7 +1699,22 @@ struct Backend::Impl {
   RenderDescriptorSet* ConstantSet(const RenderBuffer* vs, const RenderBuffer* ps, const RenderBuffer* shared) {
     return ConstantSetImpl(vs, ps, shared);
   }
-#endif
+  std::unordered_set<uint64_t> ubo_shaders;  // shaders whose constants come from set 4 (`.img` marker)
+  std::unordered_set<uint64_t> ssbo_shaders;  // set 4 is the upload chunk as a storage buffer (`.ssbo`)
+  std::unordered_map<uint64_t, int> set4_buffer_shaders;  // key -> SpirvSet4Kind of the module
+  std::map<const RenderBuffer*, std::unique_ptr<RenderDescriptorSet>> ring_buf_sets;
+  RenderDescriptorSet* RingBufSet(const RenderBuffer* chunk) {
+    if (!chunk) return nullptr;
+    auto it = ring_buf_sets.find(chunk);
+    if (it != ring_buf_sets.end()) return it->second.get();
+    RenderDescriptorSetBuilder b;
+    b.begin();
+    b.addByteAddressBuffer(0, 1);
+    b.end();
+    auto s = b.create(device);
+    if (s) s->setBuffer(0, chunk, kUploadChunk);
+    return (ring_buf_sets[chunk] = std::move(s)).get();
+  }
   std::unique_ptr<RenderTexture> null_textures[3];
   std::unique_ptr<RenderTextureView> null_views[3];
   std::unique_ptr<RenderBuffer> zero_buffer;  // dummy vertex stream
@@ -1776,6 +1888,30 @@ struct Backend::Impl {
   std::unique_ptr<RenderPipeline> depth_copy_pipeline;
   std::unordered_map<uint32_t, std::unique_ptr<RenderPipeline>> resolve_pipelines;  // by destination format
 
+  // Upload-ring 2D R32_UINT texture (set 4, binding 0): the guest shaders read constants, vertex
+  // fetch records and indirect vertex streams from it by 32-bit word index instead of BDA.
+  static constexpr uint32_t kRingTexW = 4096;
+  static constexpr uint32_t kRingTexH = 4096;
+  std::unique_ptr<RenderTexture> ring_texture;
+  std::unique_ptr<RenderDescriptorSet> ring_set;
+  bool ring_tex_uploaded = false;
+  const RenderBuffer* ring_uploaded_buffer = nullptr;  // upload chunk currently in the ring texture
+  uint64_t ring_frame = ~0ull;                        // frame the ring texture copy belongs to
+  RenderDescriptorSet* ssbo_bound = nullptr;
+  bool use_ssbo = false;
+  RenderDescriptorSet* RingSet() {
+    if (!ring_set) {
+      RenderDescriptorSetBuilder set;
+      set.begin();
+      set.addReadWriteTexture(0, 1);
+      set.end();
+      ring_set = set.create(device);
+      if (ring_set && ring_texture)
+        ring_set->setTexture(0, ring_texture.get(), RenderTextureLayout::GENERAL);
+    }
+    return ring_set.get();
+  }
+
   RenderPipeline* ResolvePipeline(RenderFormat format) {
     auto& p = resolve_pipelines[uint32_t(format)];
     if (!p) {
@@ -1787,6 +1923,15 @@ struct Backend::Impl {
       desc.renderTargetFormat[0] = format;
       desc.renderTargetBlend[0] = RenderBlendDesc::Copy();
       p = device->createGraphicsPipeline(desc);
+      if (!p) {
+        static std::unordered_map<uint32_t, bool> logged;
+        if (!logged[uint32_t(format)]) {
+          logged[uint32_t(format)] = true;
+          REXLOG_ERROR("[native] resolve pipeline for format {} failed to create on this device; "
+                       "resolves to it are skipped",
+                       uint32_t(format));
+        }
+      }
     }
     return p.get();
   }
@@ -1972,6 +2117,14 @@ struct Backend::Impl {
       desc.renderTargetFormat[0] = format;
       desc.renderTargetBlend[0] = RenderBlendDesc::Copy();
       pipeline = device->createGraphicsPipeline(desc);
+      if (!pipeline) {
+        static std::unordered_map<uint32_t, bool> blit_logged;
+        if (!blit_logged[uint32_t(format)]) {
+          blit_logged[uint32_t(format)] = true;
+          REXLOG_ERROR("[native] blit pipeline for format {} failed to create; not drawing", uint32_t(format));
+        }
+        return;
+      }
     }
     list->setGraphicsPipelineLayout(layout.get());
     list->setPipeline(pipeline.get());
@@ -1979,6 +2132,7 @@ struct Backend::Impl {
     list->setGraphicsDescriptorSet(texture_set.get(), 1);
     list->setGraphicsDescriptorSet(texture_set.get(), 2);
     list->setGraphicsDescriptorSet(sampler_set.get(), 3);
+    if (ssbo_bound) list->setGraphicsDescriptorSet(ssbo_bound, 4);
     uint32_t push[2] = {descriptor, blit_sampler};
     list->setGraphicsPushConstants(0, push, 0, sizeof(push));
     list->drawInstanced(3, 1, 0, 0);
@@ -2015,6 +2169,7 @@ struct Backend::Impl {
     list->setGraphicsDescriptorSet(texture_set.get(), 1);
     list->setGraphicsDescriptorSet(texture_set.get(), 2);
     list->setGraphicsDescriptorSet(sampler_set.get(), 3);
+    if (ssbo_bound) list->setGraphicsDescriptorSet(ssbo_bound, 4);
     int32_t push[4] = {int32_t(value), int32_t(scale), x, y};
     list->setGraphicsPushConstants(0, push, 0, sizeof(push));
     list->drawInstanced(3, 1, 0, 0);
@@ -2084,6 +2239,7 @@ struct Backend::Impl {
     list->setGraphicsDescriptorSet(texture_set.get(), 1);
     list->setGraphicsDescriptorSet(texture_set.get(), 2);
     list->setGraphicsDescriptorSet(sampler_set.get(), 3);
+    if (ssbo_bound) list->setGraphicsDescriptorSet(ssbo_bound, 4);
     const float w = data->DisplaySize.x, h = data->DisplaySize.y;
     list->setViewports(RenderViewport(0, 0, w, h));
     for (const ImDrawList* cl : data->CmdLists) {
@@ -2229,6 +2385,7 @@ struct Backend::Impl {
     InvalidateDrawState();
     Transition(list, t->texture.get(), RenderTextureLayout::COLOR_WRITE);
     list->setFramebuffer(fb.get());
+    if (!ResolvePipeline(t->format)) return;
     PassBegin("clear pass");
     PassStamp(list, "clear pass");
     pass_end = "clear pass";
@@ -2243,6 +2400,7 @@ struct Backend::Impl {
     list->setGraphicsDescriptorSet(texture_set.get(), 1);
     list->setGraphicsDescriptorSet(texture_set.get(), 2);
     list->setGraphicsDescriptorSet(sampler_set.get(), 3);
+    if (ssbo_bound) list->setGraphicsDescriptorSet(ssbo_bound, 4);
     float scale = 1.0f;
     int32_t push[6] = {int32_t(scratch.descriptor), 0, 0, 0, 0, 3};
     std::memcpy(&push[4], &scale, 4);
@@ -2470,7 +2628,6 @@ struct Backend::Impl {
     bound_fb = nullptr;  // a barrier ends the render pass; rebind before the next draw
   }
 
-#if GTAV_MOBILE
   RenderDescriptorSet* ConstantSetImpl(const RenderBuffer* vs, const RenderBuffer* ps, const RenderBuffer* shared) {
     auto key = std::make_tuple(vs, ps, shared);
     auto it = ubo_sets.find(key);
@@ -2483,7 +2640,6 @@ struct Backend::Impl {
     }
     return (ubo_sets[key] = std::move(set)).get();
   }
-#endif
 
   bool fragment_barriers = true;  // --gtav_native_fragment_barriers (live)
 
@@ -2497,7 +2653,7 @@ struct Backend::Impl {
     RenderDescriptorSetBuilder set;
     set.begin();
     set.addTexture(0, kTextureDescriptors);
-    set.end(true, kTextureDescriptors);
+    set.end();
     texture_set = set.create(device);
     RenderPipelineLayoutBuilder lb;
     lb.begin(false, true);
@@ -2506,23 +2662,142 @@ struct Backend::Impl {
     lb.addDescriptorSet(set);
     set.begin();
     set.addSampler(0, kSamplerDescriptors);
-    set.end(true, kSamplerDescriptors);
+    set.end();
     sampler_set = set.create(device);
     lb.addDescriptorSet(set);
-#if GTAV_MOBILE
-    // Set 4: the draw's constants as dynamic uniform buffers (tools/android/ubo_constants.py):
-    // VS ALU, PS ALU and shared constants, at the upload-ring offsets the push constants address.
-    ubo_builder.begin();
-    ubo_builder.addConstantBufferDynamic(0);
-    ubo_builder.addConstantBufferDynamic(1);
-    ubo_builder.addConstantBufferDynamic(2);
-    ubo_builder.end();
-    lb.addDescriptorSet(ubo_builder);
-#endif
+    if (UseUboConstants()) {
+      // Set 4: the draw's constants as dynamic uniform buffers (tools/android/ubo_constants.py):
+      // VS ALU, PS ALU and shared constants, at the upload-ring offsets the push constants address.
+      ubo_builder.begin();
+      ubo_builder.addConstantBufferDynamic(0);
+      ubo_builder.addConstantBufferDynamic(1);
+      ubo_builder.addConstantBufferDynamic(2);
+      ubo_builder.end();
+      lb.addDescriptorSet(ubo_builder);
+    }
+    // Set 4, binding 0: the upload ring, read by the patched guest shaders instead of BDA.
+    use_ssbo = !UseUboConstants() && std::getenv("GTAV_NO_SSBO_SET") == nullptr;
+    if (use_ssbo) {
+      ring_texture = device->createTexture(
+          RenderTextureDesc::Texture2D(kRingTexW, kRingTexH, 1, RenderFormat::R32_FLOAT, RenderTextureFlag::STORAGE));
+      REXLOG_INFO("[native] set 4: ring storage image {}x{} {} ({} MB), texture={}", kRingTexW, kRingTexH,
+                  ring_texture ? "created" : "FAILED", (uint64_t(kRingTexW) * kRingTexH * 4) >> 20,
+                  ring_texture != nullptr);
+      set.begin();
+      set.addReadWriteTexture(0, 1);
+      set.end();
+      lb.addDescriptorSet(set);
+    }
     lb.addPushConstant(0, 4, 24, RenderShaderStageFlag::VERTEX | RenderShaderStageFlag::PIXEL);
     lb.end();
     layout = lb.create(device);
-    if (!texture_set || !sampler_set || !layout) return false;
+    // Second layout: the same sets, but set 4 is the upload chunk as a storage buffer. Guest shaders
+    // rebuilt by tools/g350 with the ring as an SSBO (`.ssbo` marker) read exactly the bytes the CPU
+    // wrote, with no image copy and no frame of staleness.
+    if (std::getenv("GTAV_RING_SSBO") != nullptr) {
+      RenderDescriptorSetBuilder tset, sset, rset;
+      tset.begin();
+      tset.addTexture(0, kTextureDescriptors);
+      tset.end();
+      sset.begin();
+      sset.addSampler(0, kSamplerDescriptors);
+      sset.end();
+      rset.begin();
+      rset.addByteAddressBuffer(0, 1);
+      rset.end();
+      RenderPipelineLayoutBuilder sb;
+      sb.begin(false, true);
+      sb.addDescriptorSet(tset);
+      sb.addDescriptorSet(tset);
+      sb.addDescriptorSet(tset);
+      sb.addDescriptorSet(sset);
+      sb.addDescriptorSet(rset);
+      sb.addPushConstant(0, 4, 24, RenderShaderStageFlag::VERTEX | RenderShaderStageFlag::PIXEL);
+      sb.end();
+      layout_ssbo = sb.create(device);
+      REXLOG_INFO("[native] set 4 SSBO layout: {}", layout_ssbo != nullptr);
+
+      // Third layout: set 4 as a *texel buffer* (R32_UINT, Dim=Buffer) — the form Mali's compiler
+      // accepts for direct ring reads where it rejects storage buffers.
+      RenderDescriptorSetBuilder tset2, sset2, rset2;
+      tset2.begin();
+      tset2.addTexture(0, kTextureDescriptors);
+      tset2.end();
+      sset2.begin();
+      sset2.addSampler(0, kSamplerDescriptors);
+      sset2.end();
+      rset2.begin();
+      rset2.addFormattedBuffer(0, 1);
+      rset2.end();
+      RenderPipelineLayoutBuilder tb;
+      tb.begin(false, true);
+      tb.addDescriptorSet(tset2);
+      tb.addDescriptorSet(tset2);
+      tb.addDescriptorSet(tset2);
+      tb.addDescriptorSet(sset2);
+      tb.addDescriptorSet(rset2);
+      tb.addPushConstant(0, 4, 24, RenderShaderStageFlag::VERTEX | RenderShaderStageFlag::PIXEL);
+      tb.end();
+      layout_texel = tb.create(device);
+      REXLOG_INFO("[native] set 4 texel layout: {}", layout_texel != nullptr);
+    }
+    if (!texture_set || !sampler_set || !layout) {
+      REXLOG_ERROR("[native] init: descriptor sets failed: texture_set={} sampler_set={} layout={}",
+                   texture_set != nullptr, sampler_set != nullptr, layout != nullptr);
+      return false;
+    }
+    if (const char* test_dir = std::getenv("GTAV_TEST_PIPELINE")) {
+      auto load = [&](const char* name) -> std::unique_ptr<RenderShader> {
+        std::ifstream f(std::filesystem::path(test_dir) / name, std::ios::binary);
+        std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(f)),
+                                   std::istreambuf_iterator<char>());
+        if (bytes.empty()) return nullptr;
+        return device->createShader(bytes.data(), bytes.size(), "main", RenderShaderFormat::SPIRV);
+      };
+      auto test_vs = load("vs_6B5CD490AABAA095.spv");
+      auto test_ps = load("ps_D21565BE42231A0A.spv");
+      REXLOG_INFO("[native] test pipeline shaders: vs={} ps={}", test_vs != nullptr, test_ps != nullptr);
+      if (test_vs && test_ps) {
+        std::vector<RenderInputElement> test_elements;
+        test_elements.emplace_back("TEXCOORD", 0, 0, RenderFormat::R32G32B32_FLOAT, 0, 0);
+        test_elements.emplace_back("TEXCOORD", 1, 1, RenderFormat::R32G32B32_FLOAT, 0, 12);
+        test_elements.emplace_back("TEXCOORD", 12, 12, RenderFormat::B8G8R8A8_UNORM, 0, 24);
+        test_elements.emplace_back("TEXCOORD", 4, 4, RenderFormat::R32G32_FLOAT, 0, 28);
+        for (uint32_t location = 2; location < 32 && test_elements.size() < 16; location++) {
+          if (location == 4 || location == 12) continue;
+          test_elements.emplace_back("TEXCOORD", location, location, RenderFormat::R32G32B32A32_FLOAT, 15, 0);
+        }
+        RenderInputSlot test_slots[2] = {RenderInputSlot(0, 36), RenderInputSlot(15, kDummyStride)};
+        RenderSpecConstant test_specs[2];
+        auto make_test = [&](bool dummy_stream, bool blend) {
+          std::vector<RenderInputElement> elements;
+          if (dummy_stream) {
+            elements = test_elements;
+          } else {
+            elements.assign(test_elements.begin(), test_elements.begin() + 4);
+          }
+          RenderGraphicsPipelineDesc d;
+          d.pipelineLayout = layout.get();
+          d.vertexShader = test_vs.get();
+          d.pixelShader = test_ps.get();
+          d.inputElements = elements.data();
+          d.inputElementsCount = uint32_t(elements.size());
+          d.inputSlots = dummy_stream ? test_slots : &test_slots[0];
+          d.inputSlotsCount = dummy_stream ? 2 : 1;
+          d.primitiveTopology = RenderPrimitiveTopology(5);
+          d.cullMode = RenderCullMode(1);
+          d.specConstantsCount = SpecConstants(2, test_specs);
+          d.specConstants = test_specs;
+          d.renderTargetCount = 1;
+          d.renderTargetFormat[0] = RenderFormat::R16G16B16A16_FLOAT;
+          d.renderTargetBlend[0] = blend ? RenderBlendDesc::AlphaBlend() : RenderBlendDesc::Copy();
+          auto pipeline = device->createGraphicsPipeline(d);
+          return pipeline != nullptr;
+        };
+        REXLOG_INFO("[native] test pipeline: full+copy={} full+blend={} small+copy={}", make_test(true, false),
+                    make_test(true, true), make_test(false, false));
+      }
+    }
 
     for (int i = 0; i < 3; i++) {
       RenderTextureDesc desc;
@@ -2546,14 +2821,23 @@ struct Backend::Impl {
                               null_views[i].get());
     }
     texture_set->setTexture(kOverflow, null_textures[0].get(), RenderTextureLayout::SHADER_READ, null_views[0].get());
+    if (std::getenv("GTAV_NULL_TEXTURES") != nullptr) {
+      for (uint32_t i = 0; i < kTextureDescriptors; i++)
+        texture_set->setTexture(i, null_textures[0].get(), RenderTextureLayout::SHADER_READ, null_views[0].get());
+    }
     writeback_resolves = REXCVAR_GET(gtav_native) == "on";
     if (writeback_resolves)
       for (auto& pool : query_pools) pool = device->createOcclusionQueryPool(kMaxQueries);
-    zero_buffer = device->createBuffer(RenderBufferDesc::UploadBuffer(256, RenderBufferFlag::VERTEX));
-    std::memset(zero_buffer->map(), 0, 256);
+    // Zero stream for inputs the declaration does not provide. Mali wants a real (4-byte multiple)
+    // stride here: a 0 stride made every fetch of it a DATA_INVALID_FAULT.
+    zero_buffer = device->createBuffer(RenderBufferDesc::UploadBuffer(kZeroStreamBytes, RenderBufferFlag::VERTEX));
+    std::memset(zero_buffer->map(), 0, kZeroStreamBytes);
     RenderSamplerDesc linear;
     linear.addressU = linear.addressV = linear.addressW = RenderTextureAddressMode::CLAMP;
     blit_sampler = Sampler(linear);
+    if (std::getenv("GTAV_NULL_TEXTURES") != nullptr)
+      for (uint32_t i = 0; i < kSamplerDescriptors; i++)
+        sampler_set->setSampler(i, sampler_objects[blit_sampler].get());
     blit_vs = device->createShader(g_native_blit_vs, sizeof(g_native_blit_vs), "VSMain", RenderShaderFormat::SPIRV);
     blit_ps = device->createShader(g_native_blit_ps, sizeof(g_native_blit_ps), "PSMain", RenderShaderFormat::SPIRV);
     rectlist_gs = device->createShader(g_native_rectlist_gs, sizeof(g_native_rectlist_gs), "main",
@@ -2563,6 +2847,10 @@ struct Backend::Impl {
     // Adreno reports geometry shaders, but its compiler asserts on the rect-list one ("cast<Ty>()
     // argument of incompatible type"): Android expands rect lists on the CPU by default.
     if (!REXCVAR_GET(gtav_native_rect_gs)) rect_gs = false;
+    if (!rectlist_gs) {
+      rect_gs = false;
+      REXLOG_WARN("[native] rect-list geometry shader unavailable; expanding rect lists on the CPU");
+    }
     if (!rect_gs) REXLOG_INFO("[native] no geometry shaders: rect lists expanded on the CPU");
     depth_ps = device->createShader(g_native_depth_ps, sizeof(g_native_depth_ps), "PSDepth", RenderShaderFormat::SPIRV);
     diag_flat_ps = device->createShader(g_native_diag_flat_ps, sizeof(g_native_diag_flat_ps), "PSDiagFlat",
@@ -2679,10 +2967,19 @@ struct Backend::Impl {
       pipeline_warmer.Start(device, layout.get(), rect_gs ? rectlist_gs.get() : nullptr,
                             ExeDir() / "shader_cache" / "pipelines.bin", dir.empty() ? DefaultSpirvDir() : dir);
     }
-    return blit_vs && blit_ps && rectlist_gs && depth_copy_pipeline;
+    {
+      REXLOG_INFO(
+          "[native] init shaders: blit_vs={} blit_ps={} rectlist_gs={} depth_ps={} depth_copy_pipeline={}",
+          blit_vs != nullptr, blit_ps != nullptr, rectlist_gs != nullptr, depth_ps != nullptr,
+          depth_copy_pipeline != nullptr);
+      if (!depth_copy_pipeline)
+        REXLOG_WARN("[native] depth copy pipeline unavailable on this device; depth copies will be skipped");
+    }
+    return blit_vs && blit_ps && (rectlist_gs || !rect_gs);
   }
 
   uint32_t Sampler(const RenderSamplerDesc& desc) {
+    if (std::getenv("GTAV_NULL_TEXTURES") != nullptr && !sampler_objects.empty()) return 0;
     uint64_t h = Hash(&desc, sizeof(desc));
     auto it = samplers.find(h);
     if (it != samplers.end()) return it->second;
@@ -2731,7 +3028,11 @@ struct Backend::Impl {
     std::string dir = REXCVAR_GET(gtav_native_spirv_dir);
     if (dir.empty())
       dir = DefaultSpirvDir();
-    g_spirv_preload.Start(dir, device);
+    // Preloading reads every .spv in the folder into RAM and compiles it ahead of use: 110 MB of
+    // SPIR-V plus 3600 driver modules, which the 1 GB board cannot hold next to the game
+    // (the Mali OOM notifier killed the process). GTAV_NO_SHADER_PRELOAD=1 loads on demand instead.
+    static const bool preload = std::getenv("GTAV_NO_SHADER_PRELOAD") == nullptr;
+    if (preload) g_spirv_preload.Start(dir, device);
     // The tile override is <hash>_tiles2.spv, a variant the shader compiler makes from the game's own
     // shader (shader_compiler.cpp kVariants).
     std::string name = fmt::format("{}_{:016X}{}.spv", pixel ? "ps" : "vs", hash, tile_override ? "_tiles2" : "");
@@ -2752,6 +3053,10 @@ struct Backend::Impl {
         shader = device->createShader(data.data(), data.size(), "main", RenderShaderFormat::SPIRV);
       std::fclose(f);
     }
+    // Which set-4 container the module declares (the audit of the deployed census: 3606 of 3618
+    // guest shaders already read the upload ring from set 4 as a *storage buffer*; binding the
+    // storage image there made Mali fault at VA 0). Decided from the module's own decorations.
+    if (shader && !data.empty()) set4_buffer_shaders[key] = SpirvSet4Kind(data.data(), data.size());
     // vs_<hash>.indirect (written by the shader census): the shader fetches vertices by a computed
     // index and needs the raw streams (Draw fills its vfetchIndirect records).
     if (!pixel && shader) {
@@ -2761,6 +3066,26 @@ struct Backend::Impl {
       } else if (g_spirv_preload.KnownMissing(marker)) {
       } else if (FILE* m = std::fopen(fmt::format("{}/{}", dir, marker).c_str(), "rb")) {
         indirect_fetch_shaders.insert(hash);
+        std::fclose(m);
+      }
+    }
+    // {vs,ps}_<hash>.img: the shader's constants come from the set-4 ring storage image at the
+    // upload-ring offsets pushed for this draw (tools/g350 patch chain), not from device addresses.
+    if (shader) {
+      std::string marker = fmt::format("{}_{:016X}.img", pixel ? "ps" : "vs", hash);
+      if (g_spirv_preload.Contains(marker)) {
+        ubo_shaders.insert(key);
+      } else if (g_spirv_preload.KnownMissing(marker)) {
+      } else if (FILE* m = std::fopen(fmt::format("{}/{}", dir, marker).c_str(), "rb")) {
+        ubo_shaders.insert(key);
+        std::fclose(m);
+      }
+      std::string ssbo_marker = fmt::format("{}_{:016X}.ssbo", pixel ? "ps" : "vs", hash);
+      if (g_spirv_preload.Contains(ssbo_marker)) {
+        ssbo_shaders.insert(key);
+      } else if (g_spirv_preload.KnownMissing(ssbo_marker)) {
+      } else if (FILE* m = std::fopen(fmt::format("{}/{}", dir, ssbo_marker).c_str(), "rb")) {
+        ssbo_shaders.insert(key);
         std::fclose(m);
       }
     }
@@ -2940,6 +3265,10 @@ struct Backend::Impl {
   }
 
   uint32_t TextureDescriptor(RenderCommandList* list, const uint32_t words[6], uint32_t* dimension) {
+    if (std::getenv("GTAV_NULL_TEXTURES") != nullptr) {
+      *dimension = 0;
+      return kNull2D;
+    }
     uint32_t base = FetchBaseAddress(words);
     *dimension = 0;
     if (!base) return kNull2D;
@@ -3055,7 +3384,7 @@ struct Backend::Impl {
       REXLOG_INFO("[native] texture {:08X} ({}x{}, format {}) is all zero at frame {}", base & 0x1FFFFFFF,
                   dec.width, dec.height, words[1] & 0x3F, frame);
     }
-    if (t.texture && t.format != dec.format) {  // same guest texture, other host format: new texture
+    if (t.texture) {  // content changed: a fresh texture, never rewrite one an in-flight frame may sample
       dead_textures.push_back(std::move(t.texture));
       dead_views.push_back(std::move(t.view));
     }
@@ -3072,16 +3401,28 @@ struct Backend::Impl {
       texture_set->setTexture(t.descriptor, t.texture.get(), RenderTextureLayout::SHADER_READ, t.view.get());
     }
     auto staging = upload.Allocate(dec.data.size(), 512);
-    std::memcpy(staging.cpu, dec.data.data(), dec.data.size());
-    Transition(list, t.texture.get(), RenderTextureLayout::COPY_DEST);
-    for (uint32_t m = 0; m < dec.mip_count; m++) {
-      const auto& mip = dec.mips[m];
-      list->copyTextureRegion(RenderTextureCopyLocation::Subresource(t.texture.get(), m),
-                              RenderTextureCopyLocation::PlacedFootprint(staging.buffer, dec.format, mip.width,
-                                                                         mip.height, dec.depth, mip.row_texels,
-                                                                         staging.offset + mip.offset));
+    if (std::getenv("GTAV_TEXDBG") != nullptr) {
+      static int tex_dbg = 0;
+      if (tex_dbg < 60) {
+        tex_dbg++;
+        REXLOG_INFO("[native] texdbg {}x{}x{} mips {} fmt {} data {} row0 {} off0 {}", dec.width, dec.height,
+                    dec.depth, dec.mip_count, uint32_t(dec.format), dec.data.size(), dec.mips[0].row_texels,
+                    dec.mips[0].offset);
+      }
     }
-    Transition(list, t.texture.get(), RenderTextureLayout::SHADER_READ);
+    if (std::getenv("GTAV_NO_TEXTURE_UPLOAD") == nullptr &&
+        !(std::getenv("GTAV_SKIP_R8_UPLOAD") != nullptr && dec.format == RenderFormat::R8_UNORM && dec.width >= 640)) {
+      std::memcpy(staging.cpu, dec.data.data(), dec.data.size());
+      Transition(list, t.texture.get(), RenderTextureLayout::COPY_DEST);
+      for (uint32_t m = 0; m < dec.mip_count; m++) {
+        const auto& mip = dec.mips[m];
+        list->copyTextureRegion(RenderTextureCopyLocation::Subresource(t.texture.get(), m),
+                                RenderTextureCopyLocation::PlacedFootprint(staging.buffer, dec.format, mip.width,
+                                                                           mip.height, dec.depth, mip.row_texels,
+                                                                           staging.offset + mip.offset));
+      }
+      Transition(list, t.texture.get(), RenderTextureLayout::SHADER_READ);
+    }
     stat_textures++;
     return t.descriptor;
   }
@@ -3255,6 +3596,7 @@ struct Backend::Impl {
       list->setGraphicsDescriptorSet(texture_set.get(), 1);
       list->setGraphicsDescriptorSet(texture_set.get(), 2);
       list->setGraphicsDescriptorSet(sampler_set.get(), 3);
+    if (ssbo_bound) list->setGraphicsDescriptorSet(ssbo_bound, 4);
       ds.sets = true;
     }
     list->setPipeline(pipeline.get());
@@ -3406,7 +3748,7 @@ struct Backend::Impl {
 
   uint64_t PipelineKey(const DrawCommand& d, uint64_t layout_hash, RenderTarget* const color[4],
                        uint32_t count, RenderTarget* depth, const uint8_t* r, RenderPrimitiveTopology topology,
-                       uint32_t spec, uint32_t diag, bool colorless = false) {
+                       uint32_t spec, uint32_t diag, bool colorless = false, int ring_mode = 0) {
     struct {
       uint64_t vs, ps;
       uint32_t topology, count, spec, msaa, diag, colorless;
@@ -3431,7 +3773,8 @@ struct Backend::Impl {
     k.stencil[1] = regs::Read(r, regs::RB_STENCILREFMASK_BF);
     k.mode = regs::Read(r, regs::PA_SU_SC_MODE_CNTL);
     k.alpha_to_mask = (regs::Read(r, regs::RB_COLORCONTROL) >> 4) & 1;
-    uint32_t exp = (REXCVAR_GET(gtav_native_depth_clamp) ? 1u : 0u) | (REXCVAR_GET(gtav_native_lightvol_keep) ? 2u : 0u);
+    uint32_t exp = (REXCVAR_GET(gtav_native_depth_clamp) ? 1u : 0u) | (REXCVAR_GET(gtav_native_lightvol_keep) ? 2u : 0u) |
+                   (uint32_t(ring_mode) << 2);
     return Hash(&k, sizeof(k), Hash(&exp, 4, layout_hash));
   }
   static uint64_t LayoutHash(const vertex_layout::HostLayout& vl) {
@@ -3469,7 +3812,7 @@ struct Backend::Impl {
   RenderPipeline* Pipeline(uint64_t key, RenderShader* vs, RenderShader* ps, const vertex_layout::HostLayout& vl,
                            RenderTarget* const color[4], uint32_t count, RenderTarget* depth, const uint8_t* r,
                            RenderPrimitiveTopology topology, uint32_t spec, bool rect_list, uint32_t diag,
-                           bool colorless, uint64_t vs_hash, uint64_t ps_hash) {
+                           bool colorless, uint64_t vs_hash, uint64_t ps_hash, int ring_mode = 0) {
     pipeline_failed = false;
     auto it = pipelines.find(key);
     if (it != pipelines.end()) return it->second.get();
@@ -3481,12 +3824,15 @@ struct Backend::Impl {
     if (auto p = pending_pipelines.find(key); p != pending_pipelines.end()) {
       if (!WaitForJob(*p->second)) return nullptr;
       auto result = std::move(p->second->result);
+      RenderFormat pending_format = p->second->desc.renderTargetFormat[0];
       pending_pipelines.erase(p);
-      return FinishPipeline(key, std::move(result));
+      return FinishPipeline(key, std::move(result), vs_hash, ps_hash, pending_format);
     }
     ScopedMs timer{t_pipeline};
     RenderGraphicsPipelineDesc desc;
-    desc.pipelineLayout = layout.get();
+    desc.pipelineLayout = ring_mode == 3 && layout_texel ? layout_texel.get()
+                          : ring_mode == 1 && layout_ssbo ? layout_ssbo.get()
+                                                          : layout.get();
     desc.vertexShader = vs;
     desc.pixelShader = ps;
     desc.primitiveTopology = topology;
@@ -3582,13 +3928,21 @@ struct Backend::Impl {
     std::vector<RenderInputElement> elements(vl.elements, vl.elements + vl.element_count);
     bool used[32] = {};
     for (const auto& e : elements) used[e.location] = true;
-    for (uint32_t loc = 0; loc < 32; loc++)
+    // Mali (and most tiled GPUs) allow 16 vertex input attributes: filling all 32 locations with
+    // zero inputs made vkCreateGraphicsPipelines fail with VK_ERROR_INITIALIZATION_FAILED there.
+    for (uint32_t loc = 0; loc < 32 && elements.size() < 16; loc++)
       if (!used[loc])
         elements.emplace_back("TEXCOORD", 31, loc, RenderFormat::R32G32B32A32_FLOAT, kDummyStream, 0);
+    if (elements.size() > 16) {
+      static uint32_t wide_logged = 0;
+      if (wide_logged++ < 8)
+        REXLOG_INFO("[native] vertex declaration with {} inputs (device limit 16): vs {:016X} ps {:016X}",
+                    elements.size(), vs_hash, ps_hash);
+    }
     std::vector<RenderInputSlot> slots;
     for (uint32_t s = 0; s < kMaxStreams; s++)
       if (vl.stream_used[s]) slots.emplace_back(s, vl.host_stride[s]);
-    slots.emplace_back(kDummyStream, 0);
+    slots.emplace_back(kDummyStream, kDummyStride);
     desc.inputElements = elements.data();
     desc.inputElementsCount = uint32_t(elements.size());
     desc.inputSlots = slots.data();
@@ -3614,6 +3968,20 @@ struct Backend::Impl {
       pipeline_warmer.Note(key, vs_hash, ps ? ps_hash : 0, w.out);
     }
     stat_pipelines_created++;
+    {
+      const std::string& skip_pipelines = REXCVAR_GET(gtav_native_skip_pipelines);
+      if (!skip_pipelines.empty()) {
+        char key_text[32];
+        std::snprintf(key_text, sizeof(key_text), "%016llX", static_cast<unsigned long long>(key));
+        if (skip_pipelines.find(key_text) != std::string::npos) {
+          static uint32_t skipped_logged = 0;
+          if (skipped_logged++ < 32)
+            REXLOG_WARN("[native] skipping pipeline {:016X} (gtav_native_skip_pipelines)", key);
+          pipeline_failed = true;
+          return nullptr;
+        }
+      }
+    }
     if (REXCVAR_GET(gtav_native_async_pipelines) && !dumping) {
       auto job = std::make_shared<PipelineJob>();
       job->elements = std::move(elements);
@@ -3629,9 +3997,54 @@ struct Backend::Impl {
       if (!WaitForJob(*job)) return nullptr;
       auto result = std::move(job->result);
       pending_pipelines.erase(key);
-      return FinishPipeline(key, std::move(result));
+      return FinishPipeline(key, std::move(result), vs_hash, ps_hash, desc.renderTargetFormat[0]);
     }
-    return FinishPipeline(key, device->createGraphicsPipeline(desc));
+    std::unique_ptr<RenderPipeline> direct_pipeline = device->createGraphicsPipeline(desc);
+    {
+      static uint32_t desc_logged = 0;
+      if (!direct_pipeline && desc_logged < 24) {
+        desc_logged++;
+        REXLOG_INFO(
+            "[native] pipeline desc vs {:016X} ps {:016X}: topo {} cull {} inputs {} slots {} rt {} fmt0 {} "
+            "depthFmt {} depth {} write {} stencil {} msaa {} a2c {} spec {} blend0 {}",
+            vs_hash, ps_hash, uint32_t(desc.primitiveTopology), uint32_t(desc.cullMode),
+            desc.inputElementsCount, desc.inputSlotsCount, desc.renderTargetCount,
+            uint32_t(desc.renderTargetFormat[0]), uint32_t(desc.depthTargetFormat),
+            desc.depthEnabled, desc.depthWriteEnabled, desc.stencilEnabled,
+            desc.multisampling.sampleCount, desc.alphaToCoverageEnabled, desc.specConstantsCount,
+            desc.renderTargetBlend[0].blendEnabled);
+        if (desc_logged <= 2) {
+          for (uint32_t i = 0; i < desc.inputSlotsCount; i++)
+            REXLOG_INFO("[native]   slot {}: stream {} stride {}", i, desc.inputSlots[i].index,
+                        desc.inputSlots[i].stride);
+          for (uint32_t i = 0; i < desc.inputElementsCount; i++) {
+            const RenderInputElement& e = desc.inputElements[i];
+            REXLOG_INFO("[native]   elem {}: loc {} fmt {} slot {} off {}", i, e.location,
+                        uint32_t(e.format), e.slotIndex, e.alignedByteOffset);
+          }
+        }
+      }
+    }
+    if (!direct_pipeline) {
+      // Diagnostic: is the vertex input layout (32 padded attributes) what the driver rejects?
+      RenderGraphicsPipelineDesc retry = desc;
+      retry.inputElements = nullptr;
+      retry.inputElementsCount = 0;
+      retry.inputSlots = nullptr;
+      retry.inputSlotsCount = 0;
+      direct_pipeline = device->createGraphicsPipeline(retry);
+      if (direct_pipeline)
+        REXLOG_WARN("[native] pipeline {:016X} compiles only without vertex inputs", key);
+      else {
+        retry = desc;
+        retry.specConstantsCount = 0;
+        retry.specConstants = nullptr;
+        direct_pipeline = device->createGraphicsPipeline(retry);
+        if (direct_pipeline)
+          REXLOG_WARN("[native] pipeline {:016X} compiles only without specialization constants", key);
+      }
+    }
+    return FinishPipeline(key, std::move(direct_pipeline), vs_hash, ps_hash, desc.renderTargetFormat[0]);
   }
 
   // A compile that failed (iPhone: the Metal compiler service dropped its connection under memory
@@ -3647,12 +4060,14 @@ struct Backend::Impl {
   std::unordered_map<uint64_t, FailedPipeline> failed_pipelines;
   bool pipeline_failed = false;  // the last Pipeline() returned null for a failed compile
   const bool can_compile_shaders = REXCVAR_GET(gtav_native_compile);
-  RenderPipeline* FinishPipeline(uint64_t key, std::unique_ptr<RenderPipeline> result) {
+  RenderPipeline* FinishPipeline(uint64_t key, std::unique_ptr<RenderPipeline> result, uint64_t vs_hash,
+                                 uint64_t ps_hash, RenderFormat rt_format) {
     if (!result) {
       auto& f = failed_pipelines[key];
       f.tries++;
       f.retry_frame = frame + 60;
-      REXLOG_WARN("[native] pipeline {:016X} failed to compile (try {} of 3){}", key, f.tries,
+      REXLOG_WARN("[native] pipeline {:016X} failed to compile (try {} of 3) vs {:016X} ps {:016X} rt {}{}", key,
+                  f.tries, vs_hash, ps_hash, uint32_t(rt_format),
                   f.tries >= 3 ? ": its draws are skipped" : "");
       pipeline_failed = true;
       return nullptr;
@@ -3781,10 +4196,10 @@ struct Backend::Impl {
     auto run = [&](uint32_t first, uint32_t count) {
       for (uint32_t i = first * 16; i < (first + count) * 16; i += 16) Swap16Bytes(a.cpu + i, src + i, 4);
     };
-    if (use)
-      for (const auto& r : use->runs) run(r.first, r.count);
-    else
-      run(0, 256);
+    // Swap the whole constant block: the per-shader use analysis can miss ranges, and an
+    // unswapped big-endian float/int turns into a huge loop/index value on the GPU.
+    (void)use;
+    run(0, 256);
     last.offset = offset;
     last.use = use;
     last.gpu = a;
@@ -4052,6 +4467,13 @@ struct Backend::Impl {
 
   void DrawImpl(RenderCommandList* list, const FramePacket& f, const DrawCommand& d, void*) {
     prof.Start();
+    static const bool draw_dbg = std::getenv("GTAV_DRAWDBG") != nullptr;
+    static uint32_t draw_dbg_n = 0;
+    if (draw_dbg && draw_dbg_n < 60) {
+      draw_dbg_n++;
+      REXLOG_INFO("[native] drawdbg enter frame {} vs {:016X} ps {:016X} prim {} count {} elems {} indexed {}",
+                  f.index, d.vs_hash, d.ps_hash, d.primitive, d.count, d.element_count, d.indexed);
+    }
     const uint8_t* r = f.At(d.regs);
     // Did the game rewrite this draw's vertex/index memory since the D3D call? (logged with the
     // record-time profile every 300 frames)
@@ -4089,8 +4511,41 @@ struct Backend::Impl {
       return;
     RenderShader* vs = Shader(d.vs_hash, false);
     RenderShader* ps = Shader(d.ps_hash, true);
-    if (!vs || d.count == 0 || d.element_count == 0) {
+    // Marked shaders (`.img`) read their constants from the set-4 ring image at ring *offsets*;
+    // everything else reads device addresses through BDA. Decided once: the vfetch records and the
+    // push constants of this draw must agree.
+    const bool offsets = !ubo_shaders.empty() && ubo_shaders.count(d.vs_hash) &&
+                         (!d.ps_hash || ubo_shaders.count(d.ps_hash | (1ull << 63)));
+    // The census shaders declare set 4 themselves: a storage buffer (SSBO), a 2D storage image or a
+    // texel buffer (Dim=Buffer). Bind exactly that container — Mali rejects the wrong type, and it
+    // rejects storage buffers in these shaders outright, so the texel form is preferred when both
+    // stages agree on it.
+    const int vs_kind = set4_buffer_shaders.count(d.vs_hash) ? set4_buffer_shaders[d.vs_hash] : 0;
+    const int ps_kind = d.ps_hash ? (set4_buffer_shaders.count(d.ps_hash | (1ull << 63))
+                                        ? set4_buffer_shaders[d.ps_hash | (1ull << 63)]
+                                        : 0)
+                                  : 0;
+    int ring_mode = 0;
+    if (!offsets) {
+      if ((vs_kind == 3 || ps_kind == 3) && layout_texel && vs_kind != 1 && ps_kind != 1)
+        ring_mode = 3;
+      else if ((vs_kind == 1 || ps_kind == 1) && layout_ssbo)
+        ring_mode = 1;
+    }
+    static const bool push_addresses = std::getenv("GTAV_PUSH_ADDRESSES") != nullptr;
+    const bool addr = push_addresses || !(offsets || ring_mode);
+    static const bool skip_dbg = std::getenv("GTAV_SKIPDBG") != nullptr;
+    static uint32_t skip_dbg_n = 0;
+    auto skip_draw = [&](const char* why) {
       stat_skipped++;
+      if (skip_dbg && skip_dbg_n < 80) {
+        skip_dbg_n++;
+        REXLOG_INFO("[native] skip {}: vs {:016X} ps {:016X} prim {} count {} elems {}", why, d.vs_hash, d.ps_hash,
+                    d.primitive, d.count, d.element_count);
+      }
+    };
+    if (!vs || d.count == 0 || d.element_count == 0) {
+      skip_draw(vs ? "zero count" : "no vs");
       if (!vs && d.count && d.element_count && can_compile_shaders) NoteLost(lost_vs, "vs", d, r);
       return;
     }
@@ -4098,9 +4553,14 @@ struct Backend::Impl {
     // waited for: holding frames for it froze the picture to ~1 frame a second in the prologue,
     // whose shaders the PC had not seen (they are saved to shader_cache for the next PC run).
     if (!ps && d.ps_hash && can_compile_shaders) NoteLost(lost_ps, "ps", d, r);
+    static const bool skip_indirect = std::getenv("GTAV_SKIP_INDIRECT") != nullptr;
+    if (skip_indirect && indirect_fetch_shaders.count(d.vs_hash)) {
+      skip_draw("indirect vertex fetch");
+      return;
+    }
     RenderTopologyInfo topo = Topology(d.primitive);
     if (topo.skip) {
-      stat_skipped++;
+      skip_draw("topology");
       return;
     }
     RenderViewport vp = Viewport(r, regs::Surface(r).pitch, 720);
@@ -4115,7 +4575,7 @@ struct Backend::Impl {
     RenderTarget* depth = nullptr;
     uint32_t count = ActiveTargets(r, std::min(height, kMaxTargetRows), color, &depth, (dc & 3) != 0);
     if (count == 0 && !depth) {
-      stat_skipped++;
+      skip_draw("no targets");
       return;
     }
     if (redirect2x) vp = RenderViewport(vp.x * 2, vp.y * 2, vp.width * 2, vp.height * 2, vp.minDepth, vp.maxDepth);
@@ -4335,7 +4795,7 @@ struct Backend::Impl {
     uint32_t rect_slot[kMaxStreams];
     uint32_t rect_max = 0;
     if (rect_cpu && !RectGather(f, d, &rect_max)) {
-      stat_skipped++;
+      skip_draw("rect gather");
       return;
     }
     for (uint32_t s = 0; s < kMaxStreams; s++) {
@@ -4343,7 +4803,7 @@ struct Backend::Impl {
       const auto& sb = d.streams[s];
       bool inline_data = d.is_inline && s == 0;
       if (inline_data ? !d.inline_size : (!sb.address || sb.size <= sb.offset)) {
-        stat_skipped++;
+        skip_draw("empty stream");
         return;
       }
       uint32_t stride = std::max(sb.stride, 1u);
@@ -4409,6 +4869,15 @@ struct Backend::Impl {
         if (!raw[e.stream] && !inline_data && !sb.offset) {
           raw[e.stream] = ResolvedMemory(list, sb.address);
           from_resolve[e.stream] = raw[e.stream] != 0;
+          if (from_resolve[e.stream]) {
+            static bool resolved_stream_logged = false;
+            if (!resolved_stream_logged) {
+              resolved_stream_logged = true;
+              REXLOG_WARN("[native] indirect vertex fetch from a resolved render target is not "
+                          "addressable through the upload-ring SSBO; its attributes read as zero");
+            }
+            raw[e.stream] = 0;
+          }
         }
         if (!raw[e.stream]) {
           uint32_t bytes = inline_data ? d.inline_size : sb.size > sb.offset && sb.address ? sb.size - sb.offset : 0;
@@ -4416,7 +4885,7 @@ struct Backend::Impl {
           auto a = upload.Allocate(bytes, 16);
           std::memcpy(a.cpu, inline_data ? f.At(d.inline_vertices) : mem->TranslatePhysical(sb.address + sb.offset),
                       bytes);
-          raw[e.stream] = a.gpu;
+          raw[e.stream] = addr ? a.gpu : a.offset;
         }
         if (dumping) {
           const uint8_t* g = mem->TranslatePhysical(sb.address + sb.offset);
@@ -4438,19 +4907,50 @@ struct Backend::Impl {
         std::memcpy(record + 8, fields, sizeof(fields));
       }
     }
+    if (draw_dbg && draw_dbg_n <= 60) {
+      static uint32_t vb_dbg = 0;
+      if (vb_dbg < 6) {
+        vb_dbg++;
+        for (uint32_t i = 0; i < slot_count; i++)
+          REXLOG_INFO("[native] drawdbg vb frame {} slot {} host {} stride {} offset {} size {} buffer {}", f.index, i,
+                      slots[i].index, slots[i].stride, views[i].buffer.offset, views[i].size,
+                      views[i].buffer.ref != nullptr);
+      }
+    }
+    // A failed buffer creation (the 1 GB board runs the Mali OOM notifier) leaves a null reference:
+    // binding it made the GPU read at the ring offset as an address (page faults at VA 0x0/0x10240).
+    for (uint32_t i = 0; i < slot_count; i++) {
+      if (!views[i].buffer.ref) {
+        static uint32_t null_logged = 0;
+        if (null_logged++ < 8)
+          REXLOG_WARN("[native] null vertex buffer: vs {:016X} ps {:016X} count {} slot {} (upload ring out of memory)",
+                      d.vs_hash, d.ps_hash, d.count, slots[i].index);
+        skip_draw("null vertex buffer");
+        return;
+      }
+    }
     if (rect_cpu) RectDraw(d, decl, rect_slot, views);
-    views[slot_count] = RenderVertexBufferView(RenderBufferReference(zero_buffer.get()), 256);
-    slots[slot_count++] = RenderInputSlot(kDummyStream, 0);
+    if (std::getenv("GTAV_VBDBG") != nullptr && d.vs_hash == 0xE7F6A413B57ED4B3ull) {
+      static uint32_t vbdbg_n = 0;
+      if (vbdbg_n++ < 4)
+        for (uint32_t i = 0; i < slot_count; i++)
+          REXLOG_INFO("[native] vbdbg frame {} slot {} host {} stride {} off {:#x} size {} ref {} count {}", f.index, i,
+                      slots[i].index, slots[i].stride, views[i].buffer.offset, views[i].size,
+                      views[i].buffer.ref != nullptr, d.count);
+    }
+    views[slot_count] = RenderVertexBufferView(RenderBufferReference(zero_buffer.get()), uint32_t(kZeroStreamBytes));
+    slots[slot_count++] = RenderInputSlot(kDummyStream, kDummyStride);
     prof.Mark(prof.streams);
 
     uint32_t diag = count ? DiagFor(d.vs_hash, d.ps_hash) : kDiagOff;
     if (diag == kDiagFlat || diag == kDiagFlatDepthAlways) ps = diag_flat_ps.get();
-    uint64_t pkey = PipelineKey(d, decl.layout_hash, bind_color, bind_count, depth, r, topo.topology, spec, diag, colorless);
+    uint64_t pkey = PipelineKey(d, decl.layout_hash, bind_color, bind_count, depth, r, topo.topology, spec, diag, colorless,
+                                ring_mode);
     RenderPipeline* pipeline =
         Pipeline(pkey, vs, ps, vl, bind_color, bind_count, depth, r, topo.topology, spec, d.primitive == 8, diag, colorless,
-                 d.vs_hash, d.ps_hash);
+                 d.vs_hash, d.ps_hash, ring_mode);
     if (!pipeline) {
-      stat_skipped++;
+      skip_draw("no pipeline");
       if (!pipeline_failed) NoteLost(lost_pipeline, "pipeline", d, r);  // (a failed one is not held for)
       return;
     }
@@ -4599,6 +5099,69 @@ struct Backend::Impl {
       draw_state.pipeline = nullptr;
       draw_state.viewports = 0;
     }
+    // Set 4 must be known before the descriptor sets are first bound for this draw state.
+    auto shared = upload.Allocate(kSharedConstantsSize);
+    std::memcpy(shared.cpu, shared_cpu, kSharedConstantsSize);
+    if (std::getenv("GTAV_ZERO_CONSTANTS") != nullptr) {
+      std::memset(vsc.cpu, 0, kAluSize);
+      std::memset(psc.cpu, 0, kAluSize);
+      std::memset(shared.cpu, 0, kSharedConstantsSize);
+    }
+    if (std::getenv("GTAV_ZERO_VSC") != nullptr) std::memset(vsc.cpu, 0, kAluSize);
+    if (std::getenv("GTAV_ZERO_PSC") != nullptr) std::memset(psc.cpu, 0, kAluSize);
+    if (std::getenv("GTAV_ZERO_SHARED") != nullptr) std::memset(shared.cpu, 0, kSharedConstantsSize);
+    // Set 4 must be the container this draw's shaders declare, and it must be chosen *before* the
+    // descriptor sets are bound for this draw (the bind below uses ssbo_bound).
+    if (ring_mode == 3 && layout_texel) {
+      ssbo_bound = RingTexelSet(vsc.buffer);
+      static uint32_t texel_logged = 0;
+      if (texel_logged++ < 6)
+        REXLOG_INFO("[native] texel draw: chunk {} set {} (frame {})", fmt::ptr(vsc.buffer), ssbo_bound != nullptr, frame);
+    } else if (ring_mode == 1 && layout_ssbo) {
+      ssbo_bound = RingBufSet(vsc.buffer);
+      static uint32_t ssbo_logged = 0;
+      if (ssbo_logged++ < 6)
+        REXLOG_INFO("[native] ssbo draw: chunk {} set {} (frame {})", fmt::ptr(vsc.buffer), ssbo_bound != nullptr, frame);
+    } else if (use_ssbo) {
+      // Every pipeline of the default layout declares set 4 (the ring image): leaving it unbound made
+      // the GPU fault at VA 0. BDA draws do not read it, but the set must still be bound.
+      ssbo_bound = RingSet();
+      if (frame == 0) {
+        skip_draw("ring image not filled yet (frame 0)");
+        return;
+      }
+      static uint32_t ring_logged = 0;
+      if (!ssbo_bound && ring_logged++ < 4)
+        REXLOG_WARN("[native] set 4 ring descriptor set is null (ring image {}): patched shader reads are undefined",
+                    ring_texture != nullptr);
+    }
+    if (use_ssbo && ring_frame != frame) {
+      ring_frame = frame;
+      ring_uploaded_buffer = nullptr;
+    }
+    if (use_ssbo && ring_texture && ring_uploaded_buffer != shared.buffer) {
+      // Only the part of the chunk this frame can reference: copying all 64 MB every frame cost
+      // seconds per frame. Sizes are the previous frame's (same draw order, same offsets).
+      uint64_t used = std::max<uint64_t>(upload.last_max_used, 1u << 20);
+      uint32_t rows = uint32_t(std::min<uint64_t>(kRingTexH, used / (kRingTexW * 4) + 2));
+      Transition(list, ring_texture.get(), RenderTextureLayout::COPY_DEST);
+      list->copyTextureRegion(
+          RenderTextureCopyLocation::Subresource(ring_texture.get(), 0),
+          RenderTextureCopyLocation::PlacedFootprint(shared.buffer, RenderFormat::R32_FLOAT, kRingTexW, rows, 1,
+                                                     kRingTexW, 0));
+      Transition(list, ring_texture.get(), RenderTextureLayout::GENERAL);
+      ring_tex_uploaded = true;
+      ring_uploaded_buffer = shared.buffer;
+    }
+    {
+      static int ssbo_dbg = 0;
+      if (ssbo_dbg < 12) {
+        ssbo_dbg++;
+        REXLOG_INFO("[native] ssbo draw: vsc {:x}@{} psc {:x}@{} shared {:x}@{} same={}", uintptr_t(vsc.buffer),
+                    vsc.offset, uintptr_t(psc.buffer), psc.offset, uintptr_t(shared.buffer), shared.offset,
+                    vsc.buffer == shared.buffer && psc.buffer == shared.buffer);
+      }
+    }
     auto& ds = draw_state;
     if (!ds.sets) {
       list->setGraphicsPipelineLayout(layout.get());
@@ -4606,12 +5169,22 @@ struct Backend::Impl {
       list->setGraphicsDescriptorSet(texture_set.get(), 1);
       list->setGraphicsDescriptorSet(texture_set.get(), 2);
       list->setGraphicsDescriptorSet(sampler_set.get(), 3);
+      if (ssbo_bound) list->setGraphicsDescriptorSet(ssbo_bound, 4);
       ds.sets = true;
     }
     if (ds.pipeline != pipeline) {
       list->setPipeline(pipeline);
       ds.pipeline = pipeline;
       ds.bias_set = false;  // pipelines without dynamic depth bias overwrite it
+    }
+    if (ring_mode != 0) {
+      // This pipeline's layout declares set 4 as a texel buffer / SSBO, not the default ring image:
+      // descriptor sets bound under the other layout are incompatible, so bind them again here.
+      list->setGraphicsDescriptorSet(texture_set.get(), 0);
+      list->setGraphicsDescriptorSet(texture_set.get(), 1);
+      list->setGraphicsDescriptorSet(texture_set.get(), 2);
+      list->setGraphicsDescriptorSet(sampler_set.get(), 3);
+      if (ssbo_bound) list->setGraphicsDescriptorSet(ssbo_bound, 4);
     }
     if (depth) {
       float bias[2];
@@ -4629,16 +5202,19 @@ struct Backend::Impl {
         ds.bias_set = true;
       }
     }
-    auto shared = upload.Allocate(kSharedConstantsSize);
-    std::memcpy(shared.cpu, shared_cpu, kSharedConstantsSize);
-    uint64_t push[3] = {vsc.gpu, psc.gpu, shared.gpu};
+    // The Arm Mali-G31 blob rejects PhysicalStorageBuffer shaders it cannot compile, so the shaders
+    // patched by tools/g350 read their constants from the set-4 ring storage image at ring
+    // *offsets* (marked by a `.img` sidecar). Stock shaders read ring *addresses* through BDA.
+    // GTAV_PUSH_ADDRESSES=1 forces addresses for every draw.
+    uint64_t push[3] = {addr ? vsc.gpu : vsc.offset, addr ? psc.gpu : psc.offset, addr ? shared.gpu : shared.offset};
     list->setGraphicsPushConstants(0, push, 0, sizeof(push));
-#if GTAV_MOBILE
-    if (RenderDescriptorSet* cs = ConstantSet(vsc.buffer, psc.buffer, shared.buffer)) {
-      const uint32_t offsets[3] = {uint32_t(vsc.offset), uint32_t(psc.offset), uint32_t(shared.offset)};
-      list->setGraphicsDescriptorSetDynamic(cs, kConstantSet, offsets, 3);
+    static const bool push_dbg = std::getenv("GTAV_PUSHDBG") != nullptr;
+    if (push_dbg) {
+      static uint32_t push_dbg_n = 0;
+      if (push_dbg_n++ < 800)
+        REXLOG_INFO("[native] pushdbg frame {} vs {:016X} ps {:016X} mode {} vsc {:#x} psc {:#x} shared {:#x}", f.index,
+                    d.vs_hash, d.ps_hash, addr ? "addr" : "offs", push[0], push[1], push[2]);
     }
-#endif
     // Pipelines with several render targets declare one viewport per target.
     uint32_t w = count ? color[0]->width : depth->width, h = count ? color[0]->height : depth->height;
     uint32_t nvp = std::max(bind_count, 1u);
@@ -4691,7 +5267,7 @@ struct Backend::Impl {
       const bool quad = d.primitive == 13;
       uint32_t tris = quad ? d.count / 4 * 2 : d.count >= 3 ? d.count - 2 : 0;
       if (!tris || (d.indexed && (!index_data || !index_bytes))) {
-        stat_skipped++;
+        skip_draw("quad/fan tris");
         return;
       }
       auto a = upload.Allocate(uint64_t(tris) * 3 * 4, 16);
@@ -4717,7 +5293,7 @@ struct Backend::Impl {
       list->drawIndexedInstanced(tris * 3, 1, 0, d.indexed ? d.base_vertex - int32_t(snap_first) : 0, 0);
     } else if (d.indexed) {
       if (!index_data || !index_bytes) {
-        stat_skipped++;
+        skip_draw("no index data");
         return;
       }
       const uint8_t* guest = index_data;
@@ -4734,9 +5310,32 @@ struct Backend::Impl {
       }
       RenderIndexBufferView view(ib_ref, index_bytes, d.index32 ? RenderFormat::R32_UINT : RenderFormat::R16_UINT);
       BindIndexBuffer(list, view);
+      if (std::getenv("GTAV_VBDBG") != nullptr) {
+        static uint32_t ibdbg_n = 0;
+        if (ibdbg_n++ < 6)
+          REXLOG_INFO("[native] ibdbg frame {} vs {:016X} off {:#x} size {} unit {} ref {} first {} count {}", f.index,
+                      d.vs_hash, view.buffer.offset, view.size, unit, view.buffer.ref != nullptr, first_index, d.count);
+      }
       list->drawIndexedInstanced(d.count, 1, first_index, d.base_vertex - int32_t(snap_first), 0);
     } else {
       list->drawInstanced(d.count, 1, d.start - snap_first, 0);
+    }
+    if (draw_dbg && draw_dbg_n <= 60) {
+      REXLOG_INFO("[native] drawdbg issued frame {} vs {:016X} ps {:016X} count {} index {}", f.index, d.vs_hash,
+                  d.ps_hash, d.count, d.indexed);
+      static uint32_t layout_dbg = 0;
+      if (layout_dbg < 4) {
+        layout_dbg++;
+        std::string el;
+        for (uint32_t n = 0; n < vl.element_count; n++)
+          el += fmt::format(" [loc {} fmt {} off {} slot {}]", vl.elements[n].location,
+                            uint32_t(vl.elements[n].format), vl.host_offset[n], vl.elements[n].slotIndex);
+        std::string sl;
+        for (uint32_t s = 0; s < kMaxStreams; s++)
+          if (vl.stream_used[s]) sl += fmt::format(" [slot {} stride {}]", s, vl.host_stride[s]);
+        REXLOG_INFO("[native] drawdbg layout: elems {}{} slots {}{} start {} verts {}", vl.element_count, el,
+                    slot_count, sl, d.start, d.count);
+      }
     }
     stat_draws++;
     prof.Mark(prof.submit);
@@ -4936,6 +5535,7 @@ struct Backend::Impl {
     list->setGraphicsDescriptorSet(texture_set.get(), 1);
     list->setGraphicsDescriptorSet(texture_set.get(), 2);
     list->setGraphicsDescriptorSet(sampler_set.get(), 3);
+    if (ssbo_bound) list->setGraphicsDescriptorSet(ssbo_bound, 4);
     float one = 1.0f;
     int32_t push[6] = {int32_t(src->descriptor), int32_t(src->stencil_descriptor), sx1 - spx, sy1 - spy, 0,
                        (words[1] & 0x3F) == 23 ? 1 : 0};
@@ -5668,6 +6268,9 @@ struct Backend::Impl {
                (x2 - x1) * (y2 - y1) >= uint32_t(REXCVAR_GET(gtav_native_skip_resolves))) {
       // timing experiment only: the destination keeps stale contents
     } else if (shader_copy) {
+      RenderPipeline* resolve_pipeline =
+          depth_resolve ? depth_copy_pipeline.get() : ResolvePipeline(dst_format);
+      if (!resolve_pipeline) return;  // this device cannot compile the resolve shader for the format
       if (src_descriptor == src->descriptor)
         Transition(list, src->texture.get(),
                  depth_resolve ? RenderTextureLayout::DEPTH_READ : RenderTextureLayout::SHADER_READ);
@@ -5686,11 +6289,12 @@ struct Backend::Impl {
       list->setViewports(RenderViewport(float(spx), float(spy), float(sx2 - sx1), float(sy2 - sy1)));
       list->setScissors(RenderRect(spx, spy, spx + sx2 - sx1, spy + sy2 - sy1));
       list->setGraphicsPipelineLayout(layout.get());
-      list->setPipeline(depth_resolve ? depth_copy_pipeline.get() : ResolvePipeline(dst_format));
+      list->setPipeline(resolve_pipeline);
       list->setGraphicsDescriptorSet(texture_set.get(), 0);
       list->setGraphicsDescriptorSet(texture_set.get(), 1);
       list->setGraphicsDescriptorSet(texture_set.get(), 2);
       list->setGraphicsDescriptorSet(sampler_set.get(), 3);
+    if (ssbo_bound) list->setGraphicsDescriptorSet(ssbo_bound, 4);
       float scale = (IsFixed16(src->format) ? 32.0f : 1.0f) / (IsFixed16(dst_format) ? 32.0f : 1.0f);
       // Not applied: D3DRESOLVE_EXPONENTBIAS (flags bits 26-31, e.g. 0xEC000000 = -5). GTA V sets -5
       // exactly on its 16_16 resolves, the same /32 the fixed-16 rule above already applies;
@@ -5792,7 +6396,23 @@ struct Backend::Impl {
 Backend::Backend() : impl_(std::make_unique<Impl>()) {}
 Backend::~Backend() = default;
 
-bool Backend::Init(RenderDevice* device) { return impl_->Init(device); }
+bool Backend::Init(RenderDevice* device) {
+#if defined(__linux__)
+  // The Mali shader compiler recurses deeply on some of the game's shaders; the default 8 MB
+  // thread stack overflows and the driver crashes with SIGSEGV while compiling pipelines.
+  static const bool stack_configured = [] {
+    pthread_attr_t attr;
+    if (pthread_attr_init(&attr) == 0) {
+      pthread_attr_setstacksize(&attr, size_t(64) << 20);
+      pthread_setattr_default_np(&attr);
+      pthread_attr_destroy(&attr);
+    }
+    return true;
+  }();
+  (void)stack_configured;
+#endif
+  return impl_->Init(device);
+}
 bool Backend::SpirvListed(const std::string& name) { return g_spirv_preload.Listed(name); }
 
 RenderTexture* Backend::Execute(const FramePacket& f, RenderCommandList* list, uint32_t* front_descriptor) {
@@ -5986,11 +6606,43 @@ RenderTexture* Backend::Execute(const FramePacket& f, RenderCommandList* list, u
       list->writeTimestamp(s.pass_pools[s.slot].get(), i);
   }
   // The front buffer is the last resolve into the texture passed to Swap.
+  {
+    static uint32_t front_diag_logged = 0;
+    if (front_diag_logged < 30) {
+      front_diag_logged++;
+      REXLOG_INFO("[native] front diag frame {}: front_buffer={:08X} resolves={} draws={} clears={} commands={}",
+                  f.index, f.front_buffer, f.resolves.size(), f.draws.size(), f.clears.size(),
+                  f.commands.size());
+      for (const auto& resolve : f.resolves) {
+        REXLOG_INFO("[native]   resolve dest={:08X} match={}", resolve.dest_texture,
+                    resolve.dest_texture == f.front_buffer);
+      }
+    }
+  }
   for (auto it = f.resolves.rbegin(); it != f.resolves.rend(); ++it) {
     if (it->dest_texture != f.front_buffer) continue;
     const uint32_t* w = it->dest_words + 7;
-    ResolvedTexture* r = s.LatestResolved(FetchBaseAddress(w) & 0x1FFFFFFF, false, (w[2] & 0x1FFF) + 1,
-                                          ((w[2] >> 13) & 0x1FFF) + 1);
+    uint32_t front_base = FetchBaseAddress(w) & 0x1FFFFFFF;
+    uint32_t front_width = (w[2] & 0x1FFF) + 1;
+    uint32_t front_height = ((w[2] >> 13) & 0x1FFF) + 1;
+    ResolvedTexture* r = s.LatestResolved(front_base, false, front_width, front_height);
+    if (!r) {
+      static uint32_t front_miss_logged = 0;
+      if (front_miss_logged < 12) {
+        front_miss_logged++;
+        REXLOG_INFO(
+            "[native] front miss frame {}: dest {:08X} base {:08X} {}x{} resolved_latest={} "
+            "resolved_by_address={}",
+            f.index, it->dest_texture, front_base, front_width, front_height,
+            s.resolved_latest.size(), s.resolved_by_address.size());
+        for (const auto& entry : s.resolved_latest) {
+          auto key = entry.first;
+          const ResolvedTexture& rr = s.resolved[entry.second];
+          REXLOG_INFO("[native]   resolved {:08X}: {}x{} format {} descriptor {}", key, rr.width, rr.height,
+                      uint32_t(rr.format), rr.descriptor);
+        }
+      }
+    }
     if (f.index % 150 == 0 && r)
       REXLOG_INFO("[native] present {:08X}: {}x{} format {} descriptor {}", FetchBaseAddress(w), r->width,
                   r->height, uint32_t(r->format), r->descriptor);

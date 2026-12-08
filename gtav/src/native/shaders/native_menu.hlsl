@@ -9,8 +9,8 @@ struct PushConstants {
 };
 
 [[vk::push_constant]] ConstantBuffer<PushConstants> g_Push;
-Texture2D<float4> g_Textures[] : register(t0, space0);
-SamplerState g_Samplers[] : register(s0, space3);
+Texture2D<float4> g_Textures[64] : register(t0, space0);
+SamplerState g_Samplers[32] : register(s0, space3);
 
 // Vertices come in as an ordinary vertex buffer (ImDrawVert: float2 pos, float2 uv, RGBA8): no
 // device addresses or 64-bit integers, which Adreno's compiler mishandles (it crashed on them).

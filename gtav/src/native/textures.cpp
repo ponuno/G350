@@ -7,6 +7,7 @@
 
 #include <rex/graphics/pipeline/texture/info.h>
 #include <rex/graphics/pipeline/texture/util.h>
+#include <rex/cvar.h>
 #include <rex/graphics/xenos.h>
 #include <rex/kernel.h>
 #include <rex/system.h>
@@ -39,6 +40,13 @@ constexpr bool kDecodeBC = true;
 #else
 constexpr bool kDecodeBC = false;
 #endif
+
+// A hard cap on sampled texture dimensions. The guest still sees its own fetch constant; only the
+// host copy is reduced (nearest-neighbour, base mip). It is meant for 1 GB devices where the
+// texture working set, not bandwidth, is the limit: 0 keeps full resolution.
+REXCVAR_DEFINE_INT32(gtav_native_texture_max_dim, 0, "GTAV",
+                     "Native renderer (live): clamp sampled texture width/height to this maximum "
+                     "(0 = full resolution)");
 
 struct HostFormat {
   RenderFormat format;
@@ -419,6 +427,62 @@ static void PackOpaqueTo565(DecodedTexture* t) {
   t->format = RenderFormat::B5G6R5_UNORM;
 }
 
+uint32_t HostBytesPerTexel(RenderFormat format) {
+  switch (format) {
+    case RenderFormat::R8_UNORM:
+      return 1;
+    case RenderFormat::R8G8_UNORM:
+    case RenderFormat::B5G6R5_UNORM:
+    case RenderFormat::R16_UNORM:
+    case RenderFormat::R16_FLOAT:
+      return 2;
+    case RenderFormat::R8G8B8A8_UNORM:
+    case RenderFormat::R16G16_UNORM:
+    case RenderFormat::R16G16_FLOAT:
+    case RenderFormat::R32_FLOAT:
+      return 4;
+    case RenderFormat::R16G16B16A16_UNORM:
+    case RenderFormat::R16G16B16A16_SNORM:
+    case RenderFormat::R16G16B16A16_FLOAT:
+    case RenderFormat::R32G32_FLOAT:
+      return 8;
+    case RenderFormat::R32G32B32A32_FLOAT:
+      return 16;
+    default:
+      return 0;  // block-compressed or not handled
+  }
+}
+
+// Nearest-neighbour base-mip reduction for small-memory devices. The guest fetch constant and UVs
+// stay unchanged; only the host copy shrinks.
+void ClampTextureToMaxDim(DecodedTexture* t) {
+  const int32_t max_dim = REXCVAR_GET(gtav_native_texture_max_dim);
+  if (max_dim <= 0 || t->volume || t->mip_count == 0) return;
+  const uint32_t w = t->mips[0].width, h = t->mips[0].height;
+  if (w <= uint32_t(max_dim) && h <= uint32_t(max_dim)) return;
+  const uint32_t bpp = HostBytesPerTexel(t->format);
+  if (!bpp || w == 0 || h == 0) return;
+  const uint32_t factor = std::max((w + uint32_t(max_dim) - 1) / uint32_t(max_dim),
+                                   (h + uint32_t(max_dim) - 1) / uint32_t(max_dim));
+  const uint32_t dw = std::max(1u, w / factor), dh = std::max(1u, h / factor);
+  const DecodedTexture::Mip& src = t->mips[0];
+  const uint8_t* in = t->data.data() + src.offset;
+  std::vector<uint8_t> out(size_t(dw) * dh * bpp);
+  for (uint32_t y = 0; y < dh; y++) {
+    const uint32_t sy = uint64_t(y) * h / dh;
+    for (uint32_t x = 0; x < dw; x++) {
+      const uint32_t sx = uint64_t(x) * w / dw;
+      std::memcpy(out.data() + (size_t(y) * dw + x) * bpp,
+                  in + (size_t(sy) * src.row_texels + sx) * bpp, bpp);
+    }
+  }
+  t->data = std::move(out);
+  t->mips[0] = {0, dw, dh, dw};
+  t->mip_count = 1;
+  t->width = dw;
+  t->height = dh;
+}
+
 bool DecodeGuestTexture(const uint32_t words[6], DecodedTexture* out) {
   xenos::xe_gpu_texture_fetch_t fetch = {};
   fetch.dword_0 = words[0];
@@ -532,6 +596,7 @@ bool DecodeGuestTexture(const uint32_t words[6], DecodedTexture* out) {
   }
 #endif
   if (host.convert == Convert::kBC1) PackOpaqueTo565(out);
+  ClampTextureToMaxDim(out);
   return true;
 }
 

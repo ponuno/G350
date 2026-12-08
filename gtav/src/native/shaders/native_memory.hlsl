@@ -15,7 +15,7 @@ struct MemoryPush {
 };
 
 [[vk::push_constant]] ConstantBuffer<MemoryPush> g_Push;
-Texture2D<float4> g_Textures[] : register(t0, space0);
+Texture2D<float4> g_Textures[64] : register(t0, space0);
 
 // Xenos 2D tiled offset in bytes (texture util GetTiledOffset2D).
 uint TiledOffset2D(int x, int y, uint pitch, uint bppLog2) {
