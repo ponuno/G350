@@ -5,6 +5,8 @@
 | `g350.sh` | device-side probe/run wrapper (also at the repository root) |
 | `aarch64-toolchain.cmake` | Clang 20 cross toolchain for ROCKNIX/Cortex-A35 |
 | `gtav-recomp-linux-aarch64.patch` | the port patch (applies to `2a76184`) |
+| `rexglue-sdk-g350.patch` | full rexglue-sdk diff (base `f5337cdc`): G350 runtime + zero-copy |
+| `diag/` | device-side diagnostics (Vulkan/import tests, pager, run scripts) |
 | `install_data.py` | host-side extraction of Disc 1/Disc 2/TU27 into `data/` |
 | `compile_shaders.py` | PC-side XenosRecomp + dxc for shader containers dumped on the device |
 | `run_measured.sh` | runs the game and samples RSS/PSS/swap/each second |

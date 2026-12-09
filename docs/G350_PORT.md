@@ -1,5 +1,7 @@
 # GTA V recomp on ROCKNIX / BattleXP G350 (RK3326, Cortex-A35, Mali-G31, 1 GB)
 
+> Актуальный статус и точка продолжения: `docs/HANDOFF_G350_2026-12-09.md`.
+
 Status: host build complete, AArch64 runtime and game library built from the user's own
 Disc 1 + Disc 2 + TU27, device dependencies checked, shader SPIR-V generated on the PC.
 The first on-device frame and the memory measurements are the next step.
