@@ -1534,6 +1534,7 @@ struct RenderTarget {
   float scale = 1.0f;       // --gtav_native_render_scale (full-width single-sampled targets)
   uint32_t descriptor = 0;  // sampled view (single-sample color targets only)
   uint64_t written = 0;     // order of the last draw/clear into it (MsaaAlias)
+  uint64_t last_frame = 0;  // guest frame that last bound it (EvictTargets)
   std::unique_ptr<RenderFramebuffer> alias_fb;  // MsaaAlias copies into it; retired with the texture
   std::unique_ptr<RenderTextureView> view;
   uint32_t stencil_descriptor = 0;  // depth targets: R8_UINT view of the stencil aspect
@@ -2690,14 +2691,16 @@ struct Backend::Impl {
     for (const auto& [key, t] : targets)
       if (t.texture) total += uint64_t(t.width) * t.height * std::max(1u, t.msaa) * 4;
     if (total <= budget) return;
-    std::vector<std::pair<uint64_t, uint64_t>> idle;  // written, key
+    std::vector<std::pair<uint64_t, uint64_t>> idle;  // last_frame, key
     for (const auto& [key, t] : targets) {
       if (!t.texture) continue;
       bool bound = t.texture.get() == (bound_depth ? bound_depth->texture.get() : nullptr);
       for (auto* c : bound_color)
         if (c && c->texture.get() == t.texture.get()) bound = true;
       if (bound || pending_clears.count(const_cast<RenderTarget*>(&t))) continue;
-      if (target_serial > t.written + 120) idle.emplace_back(t.written, key);
+      // In guest frames, not draw serials: the transition runs ~1000 draws a frame, so a target
+      // used once per frame is always >120 draws old and would be freed and recreated every frame.
+      if (frame > t.last_frame + 120) idle.emplace_back(t.last_frame, key);
     }
     std::sort(idle.begin(), idle.end());
     uint64_t freed = 0, released = 0;
@@ -2707,6 +2710,12 @@ struct Backend::Impl {
       if (it == targets.end()) continue;
       RenderTarget& t = it->second;
       if (!t.texture) continue;
+      // In-pass resolve inputs hold views of this texture; retiring them keeps the record list
+      // valid (they are destroyed after the frame's fence).
+      if (auto set = fetch_input_sets.find(t.texture.get()); set != fetch_input_sets.end()) {
+        dead_fetch_sets.push_back(std::move(set->second));
+        fetch_input_sets.erase(set);
+      }
       if (t.descriptor) {
         NullDescriptor(t.descriptor);
         pending_free_descriptors.push_back(t.descriptor);
@@ -3387,6 +3396,7 @@ struct Backend::Impl {
     uint64_t key = uint64_t(base) | uint64_t(format) << 12 | uint64_t(depth) << 16 | uint64_t(pitch) << 17 |
                    uint64_t(msaa) << 31;
     auto& t = targets[key];
+    t.last_frame = frame;
     if (t.texture && t.height >= height) return &t;
     // The guest never states a surface height. GTA V renders its 720p targets with predicated
     // tiling (EDRAM holds only a tile of them), but D3D-level draws arrive once for the whole
