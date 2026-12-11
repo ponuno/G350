@@ -2635,12 +2635,22 @@ struct Backend::Impl {
       size_t upload_chunks = upload.chunks.size();
       for (const auto& p : parked) upload_chunks += p.upload.chunks.size();
       uint64_t target_bytes = 0;
-      for (const auto& [key, t] : targets)
-        if (t.texture) target_bytes += uint64_t(t.width) * t.height * std::max(1u, t.msaa) * 4;
+      std::vector<std::pair<uint64_t, std::string>> biggest;
+      for (const auto& [key, t] : targets) {
+        if (!t.texture) continue;
+        const uint64_t bytes = uint64_t(t.width) * t.height * std::max(1u, t.msaa) * 4;
+        target_bytes += bytes;
+        biggest.emplace_back(bytes, fmt::format("{:03X} {}x{} msaa{} {}", uint32_t(key & 0xFFF), t.width, t.height,
+                                                 t.msaa, t.depth ? "depth" : "color"));
+      }
+      std::sort(biggest.begin(), biggest.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+      std::string top;
+      for (size_t i = 0; i < biggest.size() && i < 6; i++)
+        top += fmt::format(" [{} {} MB]", biggest[i].second, biggest[i].first >> 20);
       REXLOG_INFO("[native] caches: {} textures {:.0f} MB (budget {} MB), {} buffers {:.0f} MB; {} upload chunks "
-                  "({} MB), {} render targets (~{} MB at 4 B/px)",
+                  "({} MB), {} render targets (~{} MB at 4 B/px){}",
                   textures.size(), total / 1048576.0, budget >> 20, buffers.size(), buffer_bytes / 1048576.0,
-                  upload_chunks, (upload_chunks * kUploadChunk) >> 20, targets.size(), target_bytes >> 20);
+                  upload_chunks, (upload_chunks * kUploadChunk) >> 20, targets.size(), target_bytes >> 20, top);
     }
     if (total <= budget) return;
     std::vector<std::pair<uint64_t, uint64_t>> idle;  // used_frame, key
