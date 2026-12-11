@@ -3366,8 +3366,10 @@ struct Backend::Impl {
         t.texture = std::move(old_texture);
         t.width = old_width;
         t.height = old_height;
+        return &t;
       }
-      return &t;
+      // No old texture either: the target is unusable. Callers treat nullptr as "skip this draw".
+      return nullptr;
     }
     if (!depth && !msaa) ZeroTexture(grow_list, t.texture.get(), t.format, tw, th);
     if (old_texture && grow_list) {
@@ -4037,6 +4039,8 @@ struct Backend::Impl {
       for (uint32_t i = 0; i < count; i++) {
         auto c = regs::Color(r, int(i));
         color[i] = Target(c.base, uint32_t(c.format), false, surface.pitch, surface.msaa, height);
+        // GPU OOM can leave a target without a texture: it must not reach the framebuffer.
+        if (!color[i]) return 0;
         TileAlias(c.base, uint32_t(c.format), surface.pitch, color[i]);
         if (grow_list) MsaaAlias(grow_list, c.base, uint32_t(c.format), surface.pitch, color[i]);
         color[i]->written = ++target_serial;
@@ -4046,6 +4050,7 @@ struct Backend::Impl {
     if (want_depth) {
       auto d = regs::Depth(r);
       *depth = Target(d.base, d.float24, true, surface.pitch, surface.msaa, height);
+      if (!*depth) return 0;
       // Only alongside a learned color pair of this draw: base 000 is reused at many pitches and
       // sample counts, and redirecting those unrelated MSAA passes crashed the GPU.
       bool color_pair = false;
@@ -6667,6 +6672,7 @@ struct Backend::Impl {
   }
 
   RenderFramebuffer* ResolveFramebuffer(ResolvedTexture& t, uint32_t face, uint32_t level) {
+    if (!t.texture) return nullptr;  // GPU OOM: the resolved texture has no host image
     if (t.framebuffer) return t.framebuffer.get();
     auto& target = t.subresource_targets[face << 8 | level];
     if (!target.second) {
@@ -6708,12 +6714,12 @@ struct Backend::Impl {
     if (!depth_resolve) {
       auto c = regs::Color(r, int(source));
       src = Target(c.base, uint32_t(c.format), false, surface.pitch, surface.msaa, dh);
-      if (!src->texture) return;  // target allocation failed: skip this resolve
+      if (!src || !src->texture) return;  // target allocation failed: skip this resolve
       FlushClears(list, src);
     } else {
       auto d = regs::Depth(r);
       src = Target(d.base, d.float24, true, surface.pitch, surface.msaa, dh);
-      if (!src->texture) return;  // target allocation failed: skip this resolve
+      if (!src || !src->texture) return;  // target allocation failed: skip this resolve
       if (src->msaa || !src->descriptor) return;  // TODO: multisampled depth resolves
     }
     RenderFormat guest_dst = ResolveDestFormat(words[1] & 0x3F);
@@ -6921,7 +6927,14 @@ struct Backend::Impl {
       // A copy over the whole destination need not load its old contents first.
       const bool whole = px == 0 && py == 0 && x2 - x1 >= dw && y2 - y1 >= dh && rc.dest_face == 0 &&
                          rc.dest_level == 0 && dst.discard_framebuffer && REXCVAR_GET(gtav_native_resolve_discard);
-      list->setFramebuffer(whole ? dst.discard_framebuffer.get() : ResolveFramebuffer(dst, rc.dest_face, rc.dest_level));
+      RenderFramebuffer* fb = whole ? dst.discard_framebuffer.get() : ResolveFramebuffer(dst, rc.dest_face, rc.dest_level);
+      if (!fb) {
+        static uint32_t fb_null_logged = 0;
+        if (fb_null_logged++ < 8)
+          REXLOG_WARN("[native] resolve {}x{}: framebuffer unavailable (GPU OOM?) - skipped", dw, dh);
+        return;
+      }
+      list->setFramebuffer(fb);
       rtrace("shader-fb");
       PassBegin("resolve copy");
       if (pass_times) PassStamp(list, fmt::format("resolve copy {}x{}", x2 - x1, y2 - y1));
