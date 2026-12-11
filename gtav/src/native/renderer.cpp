@@ -10,6 +10,8 @@
 #include "paths.h"
 #include "shader_compiler.h"
 
+#include <rex/platform/exceptions.h>  // SehException: the render thread survives Mali blob segfaults
+
 #include <plume_render_interface.h>
 
 #ifdef _WIN32
@@ -1674,10 +1676,25 @@ class Renderer {
       ApplyFenceCopies(frame);
       Validate(frame);
       AbStep(presented);
-      if (!Present(frame)) {
-        // Not recorded (minimized/background): clear the capture state and release the swap wait.
+      // The Mali blob segfaults inside vkCmdDraw for some resolve/draw states (the offsets
+      // +0x19e40f8/+0x199fb1c/+0x3020ec, always at the heavy streaming phases). The runtime's SEH
+      // handler turns the signal into a SehException; without a catch here the exception escapes
+      // the thread and std::terminate kills the whole game. Drop the frame and keep the game up.
+      try {
+        if (!Present(frame)) {
+          // Not recorded (minimized/background): clear the capture state and release the swap wait.
+          FenceCopiesRecorded(frame.index);
+          MarkRecorded(frame.index);
+        }
+      } catch (const rex::SehException& e) {
+        static uint32_t seh_drops = 0;
+        if (seh_drops++ < 40)
+          REXLOG_ERROR("[native] render thread dropped frame {} on SEH fault (code {} at {:#x})", frame.index,
+                       uint32_t(e.code()), e.address());
         FenceCopiesRecorded(frame.index);
         MarkRecorded(frame.index);
+        // The recording state is unknown after a mid-frame unwind: force a clean slate.
+        list_->begin();
       }
       AbRecord(presented);
       {
