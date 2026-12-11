@@ -1591,8 +1591,14 @@ struct CachedTexture {
   uint64_t pre_frame = ~0ull, pre_index = 0, pre_sampled = 0;
   uint32_t pre_words[6] = {};
   bool failed = false;
+  uint64_t failed_frame = 0;  // when failed was set: the failure is retried after kFailRetryFrames
   bool all_zero = false;  // decoded texels all zero (guest data not streamed in yet?)
 };
+
+// A failed texture (bad decode, OOM, upload-cap deferral) is retried after this many frames: guest
+// state at the first failure can be transient (mid-stream texture, CPU still writing it), and a
+// permanent black texture is worse than retrying (the loading-screen video never drew otherwise).
+constexpr uint64_t kTextureFailRetryFrames = 60;
 
 struct CachedBuffer {
   std::unique_ptr<RenderBuffer> buffer;
@@ -2658,7 +2664,7 @@ struct Backend::Impl {
   void EvictTextures() {
     EvictTexturesOverBudget();
     auto available = [&] { return kTextureDescriptors - next_descriptor + uint32_t(free_descriptors.size()); };
-    if (available() >= kTextureDescriptors / 10) return;
+    if (available() >= kTextureDescriptors / 4) return;
     constexpr uint64_t kMinIdleFrames = 600;
     std::vector<std::pair<uint64_t, uint64_t>> idle;  // used_frame, key
     for (const auto& [key, t] : textures)
@@ -2682,6 +2688,38 @@ struct Backend::Impl {
     REXLOG_INFO("[native] texture cache: {} free descriptors left, released {} textures idle for {}+ frames "
                 "({} descriptors back after this frame; {} released so far, {} cached)",
                 available(), released, kMinIdleFrames, freed, textures_evicted, textures.size());
+    if (available() >= kTextureDescriptors / 4) return;
+    // Tier 2 (the world-transition burst streams hundreds of new textures over a few frames and
+    // none of them is idle yet): evict least-recently-used textures not used by this frame.
+    // Execute starts with the GPU idle (kFramesInFlight == 1 and the previous frame's fence
+    // waited before recording), so the freed descriptors can go straight back to the free list
+    // and this frame's uploads reuse them; with more frames in flight the descriptors must wait
+    // for the fence (pending_free_descriptors).
+    std::vector<std::pair<uint64_t, uint64_t>> lru;
+    for (const auto& [key, t] : textures)
+      if (t.used_frame < frame && (t.texture || t.failed)) lru.emplace_back(t.used_frame, key);
+    std::sort(lru.begin(), lru.end());
+    const uint32_t want2 = kTextureDescriptors / 2;
+    uint32_t freed2 = 0, released2 = 0;
+    for (const auto& [used, key] : lru) {
+      if (available() + freed2 >= want2) break;
+      auto it = textures.find(key);
+      CachedTexture& t = it->second;
+      if (t.descriptor >= kFirstTextureDescriptor) {
+        if constexpr (Backend::kFramesInFlight == 1)
+          free_descriptors.push_back(t.descriptor);
+        else
+          pending_free_descriptors.push_back(t.descriptor);
+        freed2++;
+      }
+      if (t.view) dead_views.push_back(std::move(t.view));
+      if (t.texture) dead_textures.push_back(std::move(t.texture));
+      textures.erase(it);
+      released2++;
+    }
+    textures_evicted += released2;
+    REXLOG_INFO("[native] texture cache LRU: released {} textures ({} descriptors; {} free, {} cached)",
+                released2, freed2, available(), textures.size());
   }
 
   uint32_t AllocDescriptor() {
@@ -3485,7 +3523,14 @@ struct Backend::Impl {
     auto& t = textures[key];
     t.used_frame = frame;
     tprof.lookups++;
-    if (t.failed) return dim == 2 ? kNull3D : kNull2D;
+    if (t.failed) {
+      // Retry transient failures periodically: the guest may have finished writing the texture
+      // (or memory freed up). used_frame is updated above, so track the failure separately.
+      if (frame - t.failed_frame < kTextureFailRetryFrames) return dim == 2 ? kNull3D : kNull2D;
+      t.failed = false;
+      REXLOG_INFO("[native] texture {:08X}: retrying after a failure at frame {} (failed at {})",
+                  base & 0x1FFFFFFF, frame, (unsigned long long)t.failed_frame);
+    }
     // Guest memory changes under a cached texture, and the emulator's write watches see every
     // change: the CPU rewrites some textures in place (vehicle damage maps, 128x128 32_FLOAT), and
     // streaming recycles same-size slots, so another texture arrives at the same address with the
@@ -3561,6 +3606,7 @@ struct Backend::Impl {
     DecodedTexture dec;
     if (!DecodeGuestTexture(words, &dec)) {
       t.failed = true;
+      t.failed_frame = frame;
       return dim == 2 ? kNull3D : kNull2D;
     }
     uint64_t content = Hash(dec.data.data(), std::min<size_t>(dec.data.size(), 1 << 20));
@@ -3578,6 +3624,7 @@ struct Backend::Impl {
                     base & 0x1FFFFFFF, dec.width, dec.height, uint32_t(dec.data.size() >> 10),
                     uint32_t(kUploadChunk >> 10));
       t.failed = true;
+      t.failed_frame = frame;
       return dim == 2 ? kNull3D : kNull2D;
     }
     // Bring-up: write the decoded texture the GPU is about to receive, so a black sampled frame
@@ -3618,6 +3665,22 @@ struct Backend::Impl {
       dead_textures.push_back(std::move(t.texture));
       dead_views.push_back(std::move(t.view));
     }
+    // GTAV_MAX_UPLOAD_MB_PER_FRAME: cap the decode+upload work per frame. The world transition
+    // streams ~400 textures in one frame; uploading them all at once (plus their BC decode) is
+    // the burst stall. Deferred textures fail this lookup and retry on a later frame.
+    static const uint32_t max_upload_bytes = [] {
+      const char* mb = std::getenv("GTAV_MAX_UPLOAD_MB_PER_FRAME");
+      return mb ? uint32_t(std::strtoul(mb, nullptr, 10)) << 20 : ~0u >> 1;
+    }();
+    if (max_upload_bytes && upload_bytes_frame && upload_bytes_frame + dec.data.size() > max_upload_bytes) {
+      static uint32_t cap_logged = 0;
+      if (cap_logged++ % 50 == 0)
+        REXLOG_INFO("[native] texture {:08X}: upload deferred ({} KB this frame, budget {}) at frame {}",
+                    base & 0x1FFFFFFF, (unsigned long long)upload_bytes_frame >> 10, max_upload_bytes >> 10,
+                    (unsigned long long)frame);
+      return dim == 2 ? kNull3D : kNull2D;
+    }
+    upload_bytes_frame += dec.data.size();
     if (!t.texture) {
       t.format = dec.format;
       t.texture = device->createTexture(
@@ -3632,6 +3695,7 @@ struct Backend::Impl {
           REXLOG_WARN("[native] texture {:08X} {}x{} format {}: allocation failed at frame {} - sampled as null",
                       base & 0x1FFFFFFF, dec.width, dec.height, uint32_t(dec.format), frame);
         t.failed = true;
+        t.failed_frame = frame;
         return dim == 2 ? kNull3D : kNull2D;
       }
       RenderTextureViewDesc view =
@@ -3645,6 +3709,7 @@ struct Backend::Impl {
                       base & 0x1FFFFFFF, frame);
         dead_textures.push_back(std::move(t.texture));
         t.failed = true;
+        t.failed_frame = frame;
         return dim == 2 ? kNull3D : kNull2D;
       }
       if (t.descriptor < kFirstTextureDescriptor) t.descriptor = AllocDescriptor();
@@ -3657,6 +3722,7 @@ struct Backend::Impl {
         REXLOG_WARN("[native] texture {:08X}: upload staging allocation failed at frame {} - sampled as null",
                     base & 0x1FFFFFFF, frame);
       t.failed = true;
+      t.failed_frame = frame;
       return dim == 2 ? kNull3D : kNull2D;
     }
     if (std::getenv("GTAV_TEXDBG") != nullptr) {
@@ -6505,6 +6571,10 @@ struct Backend::Impl {
   bool fetch_restarted = false;   // the last in-pass resolve began a new Vulkan render pass
   uint32_t stat_fetch_restarted = 0;
 
+  // Bytes decoded+uploaded this frame (GTAV_MAX_UPLOAD_MB_PER_FRAME): the burst streams ~400
+  // textures in one frame; the cap spreads them over the following frames.
+  uint64_t upload_bytes_frame = 0;
+
   // Colour resolve as a compute dispatch (see native_resolve_compute.comp): no render pass of its
   // own, and it sits next to the resolve's guest memory writeback dispatch.
   bool compute_resolves = false;
@@ -6880,6 +6950,18 @@ struct Backend::Impl {
       rtrace("shader-pre-draw");
       list->drawInstanced(3, 1, 0, 0);
       rtrace("shader-post-draw");
+      // GTAV_FLUSH_EVERY_RESOLVE=1: end+submit+wait after every resolve draw. The last logged
+      // resolve before a hang/fault is then the faulting one (the burst batches hundreds of
+      // resolves; faults are asynchronous, so without the sync only a range is known).
+      if (flush_list && std::getenv("GTAV_FLUSH_EVERY_RESOLVE") != nullptr) {
+        static uint32_t flush_every_n = 0;
+        if (flush_every_n < 2048) {
+          flush_every_n++;
+          REXLOG_INFO("[native] flush after resolve: frame {} dst {}x{} fmt {} seq {}",
+                      (unsigned long long)f.index, dw, dh, uint32_t(dst_format), flush_every_n);
+        }
+        flush_list(list);
+      }
     } else if (src->msaa) {
       rtrace("msaa-hw");
       Transition(list, src->texture.get(), RenderTextureLayout::RESOLVE_SOURCE);
@@ -7340,6 +7422,7 @@ void Backend::BeginFrame(uint32_t slot) {
   impl_->use_fetch_resolves = REXCVAR_GET(gtav_native_fetch_resolves);
   impl_->fragment_barriers = REXCVAR_GET(gtav_native_fragment_barriers);
   impl_->slot_targets = REXCVAR_GET(gtav_native_slot_targets);  // live; EndFrame swaps the same way
+  impl_->upload_bytes_frame = 0;
   impl_->SwapFrameState(impl_->parked[slot]);
 }
 
