@@ -1860,6 +1860,9 @@ struct Backend::Impl {
     uint32_t width = 0, height = 0, msaa = 0;
     RenderFormat format = RenderFormat::UNKNOWN;
     bool depth = false;
+    // Frame the texture was returned at. A frame still in flight may reference it through its
+    // command buffer, so reuse (the new target renders into it) has to wait kFramesInFlight.
+    uint64_t retired_frame = 0;
   };
   std::vector<PooledTargetTexture> target_pool;
   uint64_t target_pool_bytes = 0;
@@ -1872,13 +1875,16 @@ struct Backend::Impl {
       return;
     }
     target_pool_bytes += bytes;
-    target_pool.push_back({std::move(tex), w, h, msaa, format, depth});
+    target_pool.push_back({std::move(tex), w, h, msaa, format, depth, frame});
   }
   std::unique_ptr<RenderTexture> TakeTargetTexture(uint32_t w, uint32_t h, uint32_t msaa, RenderFormat format,
                                                    bool depth) {
     for (size_t i = 0; i < target_pool.size(); i++) {
       PooledTargetTexture& p = target_pool[i];
       if (p.width != w || p.height != h || p.msaa != msaa || p.format != format || p.depth != depth) continue;
+      // The texture was just retired by the frame being recorded (or one a frame in flight may still
+      // read): rendering into it now would race the GPU and fault the tiler job.
+      if (p.retired_frame + Backend::kFramesInFlight > frame) continue;
       auto tex = std::move(p.texture);
       target_pool_bytes -= uint64_t(p.width) * p.height * std::max(1u, p.msaa) * 4;
       target_pool.erase(target_pool.begin() + static_cast<ptrdiff_t>(i));
