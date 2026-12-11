@@ -684,6 +684,13 @@ class Renderer {
           REXLOG_ERROR("[native] flush segment unfinished after 2 s (GPU job lost?); last draw: {}; skipping further flushes this frame",
                        Backend::LastDrawInfo());
           flush_broken_ = true;
+          // GTAV_FLUSH_EXIT=1: stop right at the first faulted submit. The blob livelocks afterwards
+          // (jobs keep faulting, the guest waits on a frame the renderer never finishes) and the
+          // board sometimes hangs hard; exiting keeps the diagnosis and the console usable.
+          if (std::getenv("GTAV_FLUSH_EXIT") != nullptr) {
+            REXLOG_ERROR("[native] flush fault: exiting to keep the device alive");
+            _exit(90);
+          }
           return;
         }
         l->begin();

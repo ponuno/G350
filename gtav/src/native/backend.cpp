@@ -5454,6 +5454,33 @@ struct Backend::Impl {
       skip_draw("rect gather");
       return;
     }
+    // The Xenos vertex fetch returns zeros past the declared vertex-buffer size (the 24-bit size
+    // field in capture.cpp), while the Mali blob reads real memory there and can fault the job
+    // (JOB_READ_FAULT 0x42). Indexed draws regularly reach past the size field, so compute the
+    // highest vertex the draw really fetches: the copies below are padded up to it.
+    const uint32_t snap_base = d.snap_vertices && !indirect_fetch_shaders.count(d.vs_hash) ? d.snap_first : 0;
+    uint32_t fetch_max_v = 0;
+    if (!rect_cpu) {
+      if (!d.indexed) {
+        fetch_max_v = uint32_t(int64_t(d.start) + d.count - snap_base);
+      } else {
+        const uint8_t* ib = d.inline_index_size ? f.At(d.inline_indices)
+                            : d.snap_index_size   ? f.At(d.snap_index)
+                            : d.index_address     ? mem->TranslatePhysical(d.index_address)
+                                                  : nullptr;
+        const uint32_t ib_bytes = d.inline_index_size ? d.inline_index_size
+                                  : d.snap_index_size ? d.snap_index_size
+                                                      : d.index_size;
+        const uint32_t unit = d.index32 ? 4 : 2;
+        if (ib && ib_bytes >= unit) {
+          for (uint32_t k = 0; k + unit <= ib_bytes; k += unit) {
+            const uint32_t v = unit == 4 ? be32(ib + k) : uint32_t(ib[k] << 8 | ib[k + 1]);
+            if (v > fetch_max_v) fetch_max_v = v;
+          }
+          fetch_max_v = uint32_t(int64_t(fetch_max_v) + d.base_vertex - int64_t(snap_base));
+        }
+      }
+    }
     for (uint32_t s = 0; s < kMaxStreams; s++) {
       if (!vl.stream_used[s]) continue;
       const auto& sb = d.streams[s];
@@ -5468,12 +5495,21 @@ struct Backend::Impl {
       const bool snapped = d.snap_vertices && !inline_data && !indirect_fetch_shaders.count(d.vs_hash);
       if (snapped) vertices = d.snap_vertices;  // the snapshot starts at vertex snap_first
       if (rect_cpu) vertices = std::min(vertices, rect_max + 1);
+      // Pad the copy to the highest fetched vertex (fetch_max_v). For raw guest streams the bytes
+      // past the size field are real guest memory and can be converted as-is; for snapshots and
+      // inline data the padding is zeroed, which is what the Xenos fetch would return anyway.
+      uint32_t copy_vertices = vertices, padded_vertices = vertices;
+      if (!rect_cpu && fetch_max_v + 1 > vertices &&
+          uint64_t(fetch_max_v + 1 - vertices) * host_stride <= (16u << 20)) {
+        padded_vertices = fetch_max_v + 1;
+        if (!snapped && !inline_data) copy_vertices = padded_vertices;
+      }
       const uint8_t* guest = inline_data ? f.At(d.inline_vertices)
                              : snapped   ? f.At(d.snap_stream[s])
                                          : mem->TranslatePhysical(sb.address + sb.offset);
       uint64_t key = Hash(&sb, sizeof(sb), decl.stream_hash[s]);
       StreamJob job;
-      job.guest = guest, job.stride = stride, job.host_stride = host_stride, job.vertices = vertices;
+      job.guest = guest, job.stride = stride, job.host_stride = host_stride, job.vertices = copy_vertices;
       for (uint32_t n = 0; n < vl.element_count; n++) {
         if (vl.elements[n].slotIndex != s) continue;
         job.elements[job.count++] = {vl.info[n], d.elements[vl.guest_index[n]].offset, vl.host_offset[n]};
@@ -5482,6 +5518,9 @@ struct Backend::Impl {
         StreamJob j = job;
         j.out = out;
         ConvertStream(j);
+        if (padded_vertices > copy_vertices)
+          std::memset(out + uint64_t(copy_vertices) * host_stride, 0,
+                      size_t(uint64_t(padded_vertices - copy_vertices) * host_stride));
       };
       RenderBufferReference ref;
       if (rect_cpu) {  // converted and expanded below (RectDraw), unless cached
@@ -5493,22 +5532,22 @@ struct Backend::Impl {
         continue;
       }
       if (inline_data || snapped) {  // per-draw data: per-frame upload memory, never cached
-        conv_bytes[inline_data ? 1 : 2] += uint64_t(vertices) * host_stride;
+        conv_bytes[inline_data ? 1 : 2] += uint64_t(copy_vertices) * host_stride;
         conv_draws[inline_data ? 1 : 2]++;
-        auto a = upload.Allocate(uint64_t(vertices) * host_stride, 16);
+        auto a = upload.Allocate(uint64_t(padded_vertices) * host_stride, 16);
         if (converter && !dumping) {  // on a worker, done before the frame is submitted
           job.out = a.cpu;
           converter->Push(job);
         } else {
-          ConvertInto(a.cpu, uint64_t(vertices) * host_stride, convert);
+          ConvertInto(a.cpu, uint64_t(padded_vertices) * host_stride, convert);
         }
         ref = RenderBufferReference(a.buffer, a.offset);
       } else {
         ref = RenderBufferReference(
-            GuestBuffer(key, sb.address + sb.offset, guest, uint64_t(vertices) * stride,
-                        uint64_t(vertices) * host_stride, convert));
+            GuestBuffer(key, sb.address + sb.offset, guest, uint64_t(copy_vertices) * stride,
+                        uint64_t(padded_vertices) * host_stride, convert));
       }
-      views[slot_count] = RenderVertexBufferView(ref, uint32_t(vertices) * host_stride);
+      views[slot_count] = RenderVertexBufferView(ref, uint32_t(padded_vertices) * host_stride);
       slots[slot_count++] = RenderInputSlot(s, host_stride);
     }
     // Vertex shaders that fetch by a computed index read the guest streams as they are (raw,
@@ -5936,28 +5975,53 @@ struct Backend::Impl {
     // JOB_READ_FAULT guard: a vertex fetch past the end of its buffer faults the Mali GPU. Bound the
     // vertices the draw will fetch (max index for indexed draws, start+count otherwise) and skip the
     // draw when a slot would read past its buffer.
+    uint32_t draw_count = d.count;  // possibly clamped by the fetch-range guard below
     if (!rect_cpu) {
-      uint32_t max_v = 0;
-      if (d.indexed && index_data && index_bytes >= (d.index32 ? 4u : 2u)) {
-        const uint32_t unit = d.index32 ? 4 : 2;
-        for (uint32_t k = 0; k + unit <= index_bytes; k += unit) {
-          const uint32_t v = unit == 4 ? be32(index_data + k) : uint32_t(index_data[k] << 8 | index_data[k + 1]);
-          if (v > max_v) max_v = v;
-        }
-        max_v = uint32_t(int64_t(max_v) + d.base_vertex - int64_t(snap_first));
-      } else if (!d.indexed) {
-        max_v = uint32_t(int64_t(d.start) + d.count - snap_first);
+      uint32_t max_v = fetch_max_v;  // computed before the streams were built (and padded for)
+      if (d.indexed && uint64_t(d.count) * (d.index32 ? 4u : 2u) > index_bytes) {
+        static uint32_t ib_count_logged = 0;
+        if (ib_count_logged++ < 10)
+          REXLOG_WARN("[native] index count past index data: vs {:016X} count {} unit {} bytes {} - skipped",
+                      d.vs_hash, d.count, d.index32 ? 4 : 2, index_bytes);
+        skip_draw("index count past data");
+        return;
       }
       for (uint32_t i = 0; i < slot_count; i++) {
         const uint32_t st = slots[i].stride;
         if (!st || slots[i].index == kDummyStream) continue;
-        if (uint64_t(max_v + 1) * st > views[i].size) {
-          static uint32_t vb_oob_logged = 0;
-          if (vb_oob_logged++ < 10)
-            REXLOG_WARN("[native] vertex fetch past buffer: vs {:016X} maxv {} stride {} size {} slot {} - skipped",
-                        d.vs_hash, max_v, st, views[i].size, slots[i].index);
-          skip_draw("vertex beyond buffer");
+        const uint64_t bsize = views[i].buffer.ref ? views[i].buffer.ref->getSize() : 0;
+        if (bsize && views[i].buffer.offset + views[i].size > bsize) {
+          static uint32_t vb_bs_logged = 0;
+          if (vb_bs_logged++ < 10)
+            REXLOG_WARN("[native] vertex buffer range past allocation: vs {:016X} offset {} size {} buffer {} slot {} - skipped",
+                        d.vs_hash, views[i].buffer.offset, views[i].size, bsize, slots[i].index);
+          skip_draw("vertex range past buffer");
           return;
+        }
+        if (uint64_t(max_v + 1) * st > views[i].size) {
+          if (d.indexed) {
+            static uint32_t vb_oob_logged = 0;
+            if (vb_oob_logged++ < 10)
+              REXLOG_WARN("[native] vertex fetch past buffer: vs {:016X} maxv {} stride {} size {} slot {} - skipped",
+                          d.vs_hash, max_v, st, views[i].size, slots[i].index);
+            skip_draw("vertex beyond buffer");
+            return;
+          }
+          // Non-indexed draw: the guest buffer copy ends where the stream ends, but the guest memory
+          // just past it is valid; fetch one vertex less instead of dropping the whole draw.
+          const uint32_t fits = uint32_t(views[i].size / st);
+          const uint32_t first = uint32_t(int64_t(d.start) - snap_first);
+          if (fits <= first) {
+            skip_draw("vertex beyond buffer");
+            return;
+          }
+          if (fits - first < draw_count) {
+            static uint32_t vb_clamp_logged = 0;
+            if (vb_clamp_logged++ < 10)
+              REXLOG_INFO("[native] vertex count clamped {} -> {} (buffer {} B, stride {}): vs {:016X}",
+                          draw_count, fits - first, views[i].size, st, d.vs_hash);
+            draw_count = fits - first;
+          }
         }
       }
     }
@@ -6011,6 +6075,17 @@ struct Backend::Impl {
         ib_ref = RenderBufferReference(GuestBuffer(key, d.index_address, guest, d.index_size, d.index_size, swap));
       }
       RenderIndexBufferView view(ib_ref, index_bytes, d.index32 ? RenderFormat::R32_UINT : RenderFormat::R16_UINT);
+      if (view.buffer.ref) {
+        const uint64_t bs = view.buffer.ref->getSize();
+        if (bs && view.buffer.offset + view.size > bs) {
+          static uint32_t ib_bs_logged = 0;
+          if (ib_bs_logged++ < 10)
+            REXLOG_WARN("[native] index buffer range past allocation: vs {:016X} offset {} size {} buffer {} - skipped",
+                        d.vs_hash, view.buffer.offset, view.size, bs);
+          skip_draw("index range past buffer");
+          return;
+        }
+      }
       BindIndexBuffer(list, view);
       if (std::getenv("GTAV_VBDBG") != nullptr) {
         static uint32_t ibdbg_n = 0;
@@ -6020,19 +6095,32 @@ struct Backend::Impl {
       }
       list->drawIndexedInstanced(d.count, 1, first_index, d.base_vertex - int32_t(snap_first), 0);
     } else {
-      list->drawInstanced(d.count, 1, d.start - snap_first, 0);
+      list->drawInstanced(draw_count, 1, d.start - snap_first, 0);
     }
     // GTAV_FLUSH_EVERY_DRAW=1: end+submit+wait after every draw and log it, so the last logged draw
     // before a GPU fault is the one whose bindings are invalid (the fault itself is asynchronous).
     if (flush_list && std::getenv("GTAV_FLUSH_EVERY_DRAW") != nullptr) {
-      static uint32_t flush_draw_n = 0;
-      if (flush_draw_n < 8192) {
-        flush_draw_n++;
-        REXLOG_INFO("[native] flush after draw {}: frame {} vs {:016X} ps {:016X} count {} index {} targets {} depth {}",
-                    flush_draw_n, (unsigned long long)f.index, d.vs_hash, d.ps_hash, d.count, d.indexed, count,
-                    depth != nullptr);
+      // GTAV_FLUSH_FROM_FRAME: only start flushing at that guest frame, so the diagnostics cost is
+      // paid in the window where the fault appears, not for the whole run.
+      static const uint64_t flush_from = [] {
+        const char* e = std::getenv("GTAV_FLUSH_FROM_FRAME");
+        return e ? std::strtoull(e, nullptr, 10) : 0ull;
+      }();
+      if (f.index >= flush_from) {
+        static uint32_t flush_draw_n = 0;
+        if (flush_draw_n < 8192) {
+          flush_draw_n++;
+          std::string streams;
+          for (uint32_t i = 0; i < slot_count; i++)
+            streams += fmt::format(" s{}:str{}:off{}:{}B:buf{}", slots[i].index, slots[i].stride,
+                                   views[i].buffer.offset, views[i].size, views[i].buffer.ref != nullptr);
+          REXLOG_INFO("[native] flush after draw {}: frame {} vs {:016X} ps {:016X} count {} index {} targets {} "
+                      "depth {} ib {:08X}/{} streams{}",
+                      flush_draw_n, (unsigned long long)f.index, d.vs_hash, d.ps_hash, d.count, d.indexed, count,
+                      depth != nullptr, d.index_address, d.index_size, streams);
+        }
+        flush_list(list);
       }
-      flush_list(list);
     }
     if (draw_dbg && draw_dbg_n <= 60) {
       REXLOG_INFO("[native] drawdbg issued frame {} vs {:016X} ps {:016X} count {} index {}", f.index, d.vs_hash,
