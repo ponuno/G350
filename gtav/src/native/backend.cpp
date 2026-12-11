@@ -233,6 +233,10 @@ REXCVAR_DEFINE_INT32(gtav_native_texture_budget_mb, 1024, "GTAV",
                      "Decoded texture cache budget: textures idle for 2 s are released above it (unified memory)");
 REXCVAR_DEFINE_INT32(gtav_native_target_budget_mb, 96, "GTAV",
                      "Render target budget: targets idle for 120 draws are released above it and recreated on demand");
+REXCVAR_DEFINE_INT32(gtav_native_target_idle_frames, 2, "GTAV",
+                     "Frames a render target may stay unused before it is recycled into the pool");
+REXCVAR_DEFINE_INT32(gtav_native_target_pool_mb, 192, "GTAV",
+                     "Recycled target textures kept for reuse (the transition allocates ~140 MB a frame)");
 REXCVAR_DEFINE_INT32(gtav_native_scaled_target_min, 640, "GTAV",
                      "Lowest guest target pitch (px) that --gtav_native_render_scale applies to (1280: 720p only)");
 // iPhone: the vertex/index buffer cache had no limit and reached 18,000 buffers (140 MB of Metal
@@ -1835,6 +1839,43 @@ struct Backend::Impl {
   PipelineWarmer pipeline_warmer;
   std::unordered_map<uint64_t, RenderTarget> targets;
   std::unordered_set<uint64_t> depth_formats_seen;  // diagnostic log of depth target variants
+
+  // Recycled target textures (see EvictTargets): the world transition allocates ~40 targets
+  // (~140 MB) a frame, and freeing at the frame's end still leaves the next frame's allocations
+  // live on top of it — that peak is what the OOM killer hits. Keeping the freed textures and
+  // handing them back to Target() keeps the total flat. Contents are stale on reuse; colour
+  // targets are zeroed right after, depth targets are cleared by the guest's first pass.
+  struct PooledTargetTexture {
+    std::unique_ptr<RenderTexture> texture;
+    uint32_t width = 0, height = 0, msaa = 0;
+    RenderFormat format = RenderFormat::UNKNOWN;
+    bool depth = false;
+  };
+  std::vector<PooledTargetTexture> target_pool;
+  uint64_t target_pool_bytes = 0;
+  void ReturnTargetTexture(std::unique_ptr<RenderTexture> tex, uint32_t w, uint32_t h, uint32_t msaa,
+                           RenderFormat format, bool depth) {
+    const uint64_t bytes = uint64_t(w) * h * std::max(1u, msaa) * 4;
+    const uint64_t cap = uint64_t(std::max(0, REXCVAR_GET(gtav_native_target_pool_mb))) << 20;
+    if (!tex || target_pool_bytes + bytes > cap) {
+      dead_textures.push_back(std::move(tex));
+      return;
+    }
+    target_pool_bytes += bytes;
+    target_pool.push_back({std::move(tex), w, h, msaa, format, depth});
+  }
+  std::unique_ptr<RenderTexture> TakeTargetTexture(uint32_t w, uint32_t h, uint32_t msaa, RenderFormat format,
+                                                   bool depth) {
+    for (size_t i = 0; i < target_pool.size(); i++) {
+      PooledTargetTexture& p = target_pool[i];
+      if (p.width != w || p.height != h || p.msaa != msaa || p.format != format || p.depth != depth) continue;
+      auto tex = std::move(p.texture);
+      target_pool_bytes -= uint64_t(p.width) * p.height * std::max(1u, p.msaa) * 4;
+      target_pool.erase(target_pool.begin() + static_cast<ptrdiff_t>(i));
+      return tex;
+    }
+    return nullptr;
+  }
   RenderCommandList* grow_list = nullptr;  // the frame's command list (Target copies grown targets on it)
   uint32_t grow_logged_ = 0;
   std::unordered_map<uint64_t, std::unique_ptr<RenderFramebuffer>> framebuffers;
@@ -2702,7 +2743,8 @@ struct Backend::Impl {
       if (bound || pending_clears.count(const_cast<RenderTarget*>(&t))) continue;
       // In guest frames, not draw serials: the transition runs ~1000 draws a frame, so a target
       // used once per frame is always >120 draws old and would be freed and recreated every frame.
-      if (frame > t.last_frame + 120) idle.emplace_back(t.last_frame, key);
+      if (frame > t.last_frame + uint64_t(std::max<int32_t>(1, REXCVAR_GET(gtav_native_target_idle_frames))))
+        idle.emplace_back(t.last_frame, key);
     }
     std::sort(idle.begin(), idle.end());
     uint64_t freed = 0, released = 0;
@@ -2730,7 +2772,7 @@ struct Backend::Impl {
       if (t.view) dead_views.push_back(std::move(t.view));
       if (t.stencil_view) dead_views.push_back(std::move(t.stencil_view));
       if (t.alias_fb) dead_framebuffers.push_back(std::move(t.alias_fb));
-      dead_textures.push_back(std::move(t.texture));
+      ReturnTargetTexture(std::move(t.texture), Sz(t.width, t.scale), Sz(t.height, t.scale), t.msaa, t.format, t.depth);
       // Do NOT erase the entry: other structures (msaa_aliases, tile bookkeeping) hold RenderTarget
       // pointers into this map, and a dangling pointer crashed the blob's vkCmdDraw. Leave an empty
       // shell; Target() recreates the texture when the guest names this surface again, and every
@@ -3459,8 +3501,12 @@ struct Backend::Impl {
                   : 1.0f;
     RenderMultisampling ms(SampleCount(msaa));
     const uint32_t tw = Sz(t.width, t.scale), th = Sz(t.height, t.scale);
-    t.texture = device->createTexture(depth ? RenderTextureDesc::DepthTarget(tw, th, t.format, ms)
-                                            : RenderTextureDesc::ColorTarget(tw, th, t.format, ms));
+    // Reuse a recycled texture of the exact shape (see target_pool): the transition allocates
+    // dozens of targets a frame and the allocator churn was the OOM peak.
+    t.texture = TakeTargetTexture(tw, th, t.msaa, t.format, depth);
+    if (!t.texture)
+      t.texture = device->createTexture(depth ? RenderTextureDesc::DepthTarget(tw, th, t.format, ms)
+                                              : RenderTextureDesc::ColorTarget(tw, th, t.format, ms));
     if (!t.texture) {
       // The 1 GB board runs out of GPU memory during loading; the Mali driver then returns null.
       // Using that target faulted the GPU (DATA_INVALID_FAULT) right after a failed 264-page
