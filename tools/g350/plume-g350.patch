@@ -237,7 +237,7 @@ index ad63e0e..2ad1ad4 100644
          RenderFramebufferDesc() = default;
  
 diff --git a/plume_vulkan.cpp b/plume_vulkan.cpp
-index 4fdc4bf..01e5653 100644
+index 4fdc4bf..981cdeb 100644
 --- a/plume_vulkan.cpp
 +++ b/plume_vulkan.cpp
 @@ -11,7 +11,16 @@
@@ -807,9 +807,9 @@ index 4fdc4bf..01e5653 100644
 -            activeRenderPass = targetFramebuffer->renderPass;
 +            activeRenderPass = beginInfo.renderPass;
 +            g_statRenderPasses++;
-+        }
-+    }
-+
+         }
+     }
+ 
 +    void VulkanCommandList::setFragmentShadingRate(uint32_t width, uint32_t height) {
 +        const uint32_t rate = (width << 4) | height;
 +        if (!queue->device->fragmentShadingRateSupported || rate == shadingRate) {
@@ -841,10 +841,10 @@ index 4fdc4bf..01e5653 100644
 +            }
 +            g_statClearsPartial++;
 +            return false;
-         }
++        }
 +        return true;
-     }
- 
++    }
++
      void VulkanCommandList::endActiveRenderPass() {
 +        if (activeRenderPass == VK_NULL_HANDLE && pendingClearMask != 0 && targetFramebuffer != nullptr) {
 +            // Clears with no draw after them still happen: an empty pass that only clears.
@@ -1043,7 +1043,29 @@ index 4fdc4bf..01e5653 100644
          if (res != VK_SUCCESS) {
              fprintf(stderr, "volkInitialize failed with error code 0x%X.\n", res);
              return;
-@@ -4666,6 +5075,26 @@ namespace plume {
+@@ -4615,6 +5024,21 @@ namespace plume {
+ #   endif
+         
+         res = vkCreateInstance(&createInfo, nullptr, &instance);
++        if (res == VK_ERROR_INCOMPATIBLE_DRIVER) {
++            // Vulkan 1.0-only driver (Mesa PanVK on RK3562, for example): 1.0 implementations are
++            // required to reject a higher apiVersion with VK_ERROR_INCOMPATIBLE_DRIVER. Retry with
++            // the lower versions; the renderer treats everything above 1.0 as optional anyway.
++            static const uint32_t kFallbackVersions[] = {VK_API_VERSION_1_1, VK_API_VERSION_1_0};
++            for (uint32_t version : kFallbackVersions) {
++                appInfo.apiVersion = version;
++                res = vkCreateInstance(&createInfo, nullptr, &instance);
++                if (res == VK_SUCCESS) {
++                    fprintf(stderr, "vkCreateInstance: using Vulkan %u.%u (device is 1.0-only)\n",
++                            VK_VERSION_MAJOR(version), VK_VERSION_MINOR(version));
++                    break;
++                }
++            }
++        }
+         if (res != VK_SUCCESS) {
+             fprintf(stderr, "vkCreateInstance failed with error code 0x%X.\n", res);
+             return;
+@@ -4666,6 +5090,26 @@ namespace plume {
          return instance != nullptr;
      }
  
