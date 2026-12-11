@@ -5933,6 +5933,34 @@ struct Backend::Impl {
                                 : d.snap_index_size ? f.At(d.snap_index)
                                 : d.index_address   ? mem->TranslatePhysical(d.index_address) : nullptr;
     uint32_t index_bytes = d.inline_index_size ? d.inline_index_size : d.snap_index_size ? d.snap_index_size : d.index_size;
+    // JOB_READ_FAULT guard: a vertex fetch past the end of its buffer faults the Mali GPU. Bound the
+    // vertices the draw will fetch (max index for indexed draws, start+count otherwise) and skip the
+    // draw when a slot would read past its buffer.
+    if (!rect_cpu) {
+      uint32_t max_v = 0;
+      if (d.indexed && index_data && index_bytes >= (d.index32 ? 4u : 2u)) {
+        const uint32_t unit = d.index32 ? 4 : 2;
+        for (uint32_t k = 0; k + unit <= index_bytes; k += unit) {
+          const uint32_t v = unit == 4 ? be32(index_data + k) : uint32_t(index_data[k] << 8 | index_data[k + 1]);
+          if (v > max_v) max_v = v;
+        }
+        max_v = uint32_t(int64_t(max_v) + d.base_vertex - int64_t(snap_first));
+      } else if (!d.indexed) {
+        max_v = uint32_t(int64_t(d.start) + d.count - snap_first);
+      }
+      for (uint32_t i = 0; i < slot_count; i++) {
+        const uint32_t st = slots[i].stride;
+        if (!st || slots[i].index == kDummyStream) continue;
+        if (uint64_t(max_v + 1) * st > views[i].size) {
+          static uint32_t vb_oob_logged = 0;
+          if (vb_oob_logged++ < 10)
+            REXLOG_WARN("[native] vertex fetch past buffer: vs {:016X} maxv {} stride {} size {} slot {} - skipped",
+                        d.vs_hash, max_v, st, views[i].size, slots[i].index);
+          skip_draw("vertex beyond buffer");
+          return;
+        }
+      }
+    }
     if (rect_cpu) {
       list->drawInstanced(uint32_t(rect_src.size() / 3) * 6, 1, 0, 0);
     } else if (d.primitive == 13 || d.primitive == 5) {
