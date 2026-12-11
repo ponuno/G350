@@ -3468,6 +3468,11 @@ struct Backend::Impl {
       return nullptr;
     }
     if (!depth && !msaa) ZeroTexture(grow_list, t.texture.get(), t.format, tw, th);
+    // The world transition creates 40+ targets inside a single frame (~150 MB); the BeginFrame
+    // eviction runs too late (the peak OOMs first). Free the idle ones as each new target is
+    // created — this frame's targets have last_frame == frame and are never touched here; the
+    // freed textures/views are destroyed in FrameComplete, after the frame's recording is done.
+    EvictTargets();
     if (old_texture && grow_list) {
       Transition(grow_list, old_texture.get(), RenderTextureLayout::COPY_SOURCE);
       Transition(grow_list, t.texture.get(), RenderTextureLayout::COPY_DEST);
