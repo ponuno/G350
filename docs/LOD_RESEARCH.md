@@ -65,7 +65,33 @@ python3 tools/g350/lod_scan.py gtav_game.so --min 10 --max 20000 --out lod_candi
 - [ ] measurement harness (guest Pss before/after) automated
 - [ ] first patched constant tested
 
-### First scan result (2026-12-12)
+### Second step: data tables and integer budgets (also negative)
+
+- `.data` has 399 860 words and **zero** floats in [1, 1e6] (pointers/zeros only); `.rodata` has
+  248 in range out of 154 010. No monotonic LOD ladder was found, at any struct stride 1..12 in
+  either direction (`--data-arrays`).
+- `budget_scan.py` (MOVZ/MOVK constants 8..512 MB) returns 66 314 hits / 3 208 distinct values,
+  dominated by address arithmetic (`0x1080000` 24 728 times, `0x16b60f3`...). No single "streamer
+  budget" stands out.
+
+Conclusion: the title computes residency from data it loads at runtime (RPF tables), so **static
+constant hunting is not the way in**. Two viable dynamic routes:
+
+### Route A (recommended): cull in our renderer, not in the guest
+
+The recompiled renderer already reads every draw's vertex data and the vertex-shader constants
+(VSC) for the frame, so the view-projection matrix is available on the host. Compute a bounding
+sphere per draw from its vertices, transform its centre, and skip draws beyond N metres (a new
+`--gtav_native_cull_distance`). Skipping before the texture bind also avoids decoding/uploading the
+draw's textures, which is where the guest's working set and our texture cache grow.
+
+No guest patching, no version coupling, and it is measurable with the same protocol (draws/frame,
+`Pss_Anon`, `MemAvailable`, front PPM).
+
+### Route B: trace the streamer
+Instrument the guest memory layer to log large reads (RPF streaming) and find the table the
+streamer keeps resident; patch that table. More faithful, much more work and risk.
+
 
 `lod_scan.py` decodes ADRP+ADD/LDR and FMOV literals in the 83 MB `.text`:
 
