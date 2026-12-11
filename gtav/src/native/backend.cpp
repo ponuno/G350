@@ -233,6 +233,8 @@ REXCVAR_DEFINE_INT32(gtav_native_texture_budget_mb, 1024, "GTAV",
                      "Decoded texture cache budget: textures idle for 2 s are released above it (unified memory)");
 REXCVAR_DEFINE_INT32(gtav_native_target_budget_mb, 96, "GTAV",
                      "Render target budget: targets idle for 120 draws are released above it and recreated on demand");
+REXCVAR_DEFINE_INT32(gtav_native_scaled_target_min, 640, "GTAV",
+                     "Lowest guest target pitch (px) that --gtav_native_render_scale applies to (1280: 720p only)");
 // iPhone: the vertex/index buffer cache had no limit and reached 18,000 buffers (140 MB of Metal
 // memory plus driver objects) within minutes of driving; the app was killed at ~2.2 GB.
 #if GTAV_MOBILE
@@ -3445,7 +3447,12 @@ struct Backend::Impl {
     t.height = height;
     t.msaa = msaa;
     t.depth = depth;
-    t.scale = rs != 1.0f && !msaa && pitch >= 1280 ? rs : 1.0f;
+    // Render scale: on this 1 GB board the world transition's targets alone peak near 300 MB, so
+    // the scale applies to the 640-wide scene/shadow targets too (--gtav_native_scaled_target_min,
+    // default 640; 1280 was the original full-resolution-only rule).
+    t.scale = rs != 1.0f && !msaa && pitch >= uint32_t(std::max(16, REXCVAR_GET(gtav_native_scaled_target_min)))
+                  ? rs
+                  : 1.0f;
     RenderMultisampling ms(SampleCount(msaa));
     const uint32_t tw = Sz(t.width, t.scale), th = Sz(t.height, t.scale);
     t.texture = device->createTexture(depth ? RenderTextureDesc::DepthTarget(tw, th, t.format, ms)
@@ -3468,11 +3475,6 @@ struct Backend::Impl {
       return nullptr;
     }
     if (!depth && !msaa) ZeroTexture(grow_list, t.texture.get(), t.format, tw, th);
-    // The world transition creates 40+ targets inside a single frame (~150 MB); the BeginFrame
-    // eviction runs too late (the peak OOMs first). Free the idle ones as each new target is
-    // created — this frame's targets have last_frame == frame and are never touched here; the
-    // freed textures/views are destroyed in FrameComplete, after the frame's recording is done.
-    EvictTargets();
     if (old_texture && grow_list) {
       Transition(grow_list, old_texture.get(), RenderTextureLayout::COPY_SOURCE);
       Transition(grow_list, t.texture.get(), RenderTextureLayout::COPY_DEST);
