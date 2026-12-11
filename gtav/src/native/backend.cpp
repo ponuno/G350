@@ -231,6 +231,8 @@ REXCVAR_DEFINE_DOUBLE(gtav_native_farpin_scale, 1.0, "GTAV",
 REXCVAR_DEFINE_STRING(gtav_native_skip_ps, "", "GTAV", "Diagnostic: drop draws with these pixel shader hashes");
 REXCVAR_DEFINE_INT32(gtav_native_texture_budget_mb, 1024, "GTAV",
                      "Decoded texture cache budget: textures idle for 2 s are released above it (unified memory)");
+REXCVAR_DEFINE_INT32(gtav_native_target_budget_mb, 96, "GTAV",
+                     "Render target budget: targets idle for 120 draws are released above it and recreated on demand");
 // iPhone: the vertex/index buffer cache had no limit and reached 18,000 buffers (140 MB of Metal
 // memory plus driver objects) within minutes of driving; the app was killed at ~2.2 GB.
 #if GTAV_MOBILE
@@ -2666,6 +2668,56 @@ struct Backend::Impl {
                   freed_bytes / 1048576.0, textures.size(), (total - freed_bytes) / 1048576.0);
   }
   uint32_t budget_logs = 0, buffer_budget_logs = 0, low_memory_logs = 0;
+
+  // Render targets are never freed by the guest, and the streaming transition creates dozens of
+  // them (81 seen: colour, depth, MSAA variants at many pitches — ~300 MB of GPU memory on the
+  // 1 GB board, which is what the OOM killer hits at the world transition). Drop the ones no draw
+  // has touched for a while; Target() recreates them on demand (their contents are scene data the
+  // guest streams again, and the frame's own writes happened long ago).
+  void EvictTargets() {
+    const uint64_t budget = uint64_t(std::max(8, REXCVAR_GET(gtav_native_target_budget_mb))) << 20;
+    uint64_t total = 0;
+    for (const auto& [key, t] : targets)
+      if (t.texture) total += uint64_t(t.width) * t.height * std::max(1u, t.msaa) * 4;
+    if (total <= budget) return;
+    std::vector<std::pair<uint64_t, uint64_t>> idle;  // written, key
+    for (const auto& [key, t] : targets) {
+      if (!t.texture) continue;
+      bool bound = t.texture.get() == (bound_depth ? bound_depth->texture.get() : nullptr);
+      for (auto* c : bound_color)
+        if (c && c->texture.get() == t.texture.get()) bound = true;
+      if (bound || pending_clears.count(const_cast<RenderTarget*>(&t))) continue;
+      if (target_serial > t.written + 120) idle.emplace_back(t.written, key);
+    }
+    std::sort(idle.begin(), idle.end());
+    uint64_t freed = 0, released = 0;
+    for (const auto& [written, key] : idle) {
+      if (total - freed <= budget * 3 / 4) break;
+      auto it = targets.find(key);
+      if (it == targets.end()) continue;
+      RenderTarget& t = it->second;
+      if (!t.texture) continue;
+      if (t.descriptor) {
+        NullDescriptor(t.descriptor);
+        pending_free_descriptors.push_back(t.descriptor);
+      }
+      if (t.stencil_descriptor) {
+        NullDescriptor(t.stencil_descriptor);
+        pending_free_descriptors.push_back(t.stencil_descriptor);
+      }
+      freed += uint64_t(t.width) * t.height * std::max(1u, t.msaa) * 4;
+      if (t.view) dead_views.push_back(std::move(t.view));
+      if (t.stencil_view) dead_views.push_back(std::move(t.stencil_view));
+      if (t.alias_fb) dead_framebuffers.push_back(std::move(t.alias_fb));
+      dead_textures.push_back(std::move(t.texture));
+      targets.erase(it);
+      released++;
+    }
+    // Framebuffers reference the freed textures: retire the whole cache (it rebuilds per pass).
+    if (released) RetireFramebuffers();
+    REXLOG_INFO("[native] target cache: released {} idle targets (~{} MB), {} left (~{} MB, budget {} MB)",
+                released, freed >> 20, targets.size(), (total - freed) >> 20, budget >> 20);
+  }
 
   void EvictTextures() {
     EvictTexturesOverBudget();
@@ -7146,6 +7198,7 @@ RenderTexture* Backend::Execute(const FramePacket& f, RenderCommandList* list, u
   s.free_descriptors.insert(s.free_descriptors.end(), s.cooldown_descriptors.begin(), s.cooldown_descriptors.end());
   s.cooldown_descriptors.clear();
   s.EvictTextures();
+  s.EvictTargets();
   s.EvictRectCache();
   s.InvalidateDrawState();
   s.prof = {};
