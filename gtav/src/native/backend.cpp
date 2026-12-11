@@ -72,7 +72,13 @@ static bool UseUboConstants() {
 
 // What the module declares at set 4 binding 0: 0 none, 1 storage buffer (SSBO), 2 2D storage image,
 // 3 texel buffer (Dim=Buffer image, sampled). The census shaders mostly use one of these.
-static int SpirvSet4Kind(const uint8_t* data, size_t size) {  if (!data || size < 20) return 0;
+static int SpirvSet4Kind(const uint8_t* data, size_t size) {
+  // GTAV_CENSUS_LEGACY=1 reproduces the pre-fix classification (always "no set 4"): the draw
+  // then takes the base layout and pushes device addresses. Kept for the A/B that showed the
+  // 04:10 binary drew the overlay without faults while the census-fixed one faults.
+  static const bool legacy_census = std::getenv("GTAV_CENSUS_LEGACY") != nullptr;
+  if (legacy_census) return 0;
+  if (!data || size < 20) return 0;
   const uint32_t* w = reinterpret_cast<const uint32_t*>(data);
   const size_t n = size / 4;
   if (w[0] != 0x07230203) return 0;
@@ -106,13 +112,16 @@ static int SpirvSet4Kind(const uint8_t* data, size_t size) {  if (!data || size 
     while (j < n) {
       const uint32_t op2 = w[j] & 0xFFFF, c2 = w[j] >> 16;
       if (c2 == 0) break;
-      if (w[j + 1] == pointee) {
+      // Only type instructions declare the id we are looking for. Matching any instruction's
+      // first operand also matches OpDecorate/OpMemberDecorate of the type (its target id), which
+      // made every shader whose struct is decorated (all of them) report "no set 4" and take the
+      // storage-image layout: Mali then rejects the pipeline (VK_ERROR_INITIALIZATION_FAILED).
+      if ((op2 == 25 || op2 == 30 || op2 == 28 || op2 == 29) && w[j + 1] == pointee) {
         if (op2 == 25) {  // OpTypeImage: ... dim (5), ... sampled (7), format (8)
           const uint32_t dim = w[j + 3], sampled = w[j + 7];
           return (dim == 5 /*Buffer*/ && sampled == 1) ? 3 : 2;
         }
-        if (op2 == 30 || op2 == 28 || op2 == 29) return 1;  // struct / array = storage buffer
-        break;
+        return 1;  // OpTypeStruct / OpTypeArray / OpTypeRuntimeArray = storage buffer
       }
       j += c2;
     }
@@ -407,7 +416,9 @@ uint32_t DiagFor(uint64_t vs_hash, uint64_t ps_hash) {
 
 // Mali-G31 (and mobile GPUs in general) allows at most 256 sampled images per shader stage, so the
 // bindless texture heap is capped at 128 slots (and 32 samplers) instead of the desktop 32768/1024.
-constexpr uint32_t kTextureDescriptors = 64;
+// G350: 64 overflowed during the world-transition burst (49+ textures live at once), leaving
+// resources on kOverflow whose sampling faults the GPU (DATA_INVALID_FAULT). 256 = the stage limit.
+constexpr uint32_t kTextureDescriptors = 256;
 constexpr uint32_t kSamplerDescriptors = 32;
 // kOverflow: where a resource goes when the heap is full even after evicting (never sampled on
 // purpose; it used to land on kNull2D, so every "no texture" slot showed the newest texture).
@@ -1539,6 +1550,7 @@ struct ResolvedTexture {
   bool depth_copy = false;  // R32F copy of a depth resolve (only for depth-format fetches)
   float scale = 1.0f;       // of the source target: the texture is width * scale by height * scale
   uint64_t serial = 0;  // last write order
+  uint64_t created_frame = ~0ull;  // guest frame that created the texture
   // Cube faces and mip levels (resolves with a destination level/face): 6 layers for cubes,
   // the fetch constant's mip count, one render view + framebuffer per written (face, level).
   uint32_t mips = 1, layers = 1;
@@ -1963,6 +1975,7 @@ struct Backend::Impl {
   std::unique_ptr<RenderShader> blit_vs, blit_ps, rectlist_gs, depth_ps, resolve_ps, depth_pack_ps, diag_flat_ps, alpha_ps;
   std::unique_ptr<RenderPipeline> depth_pack_pipeline;
   std::unique_ptr<RenderPipeline> depth_copy_pipeline;
+  std::function<void(RenderCommandList*)> flush_list;
   std::unordered_map<uint32_t, std::unique_ptr<RenderPipeline>> resolve_pipelines;  // by destination format
 
   // Upload-ring 2D R32_UINT texture (set 4, binding 0): the guest shaders read constants, vertex
@@ -2527,18 +2540,52 @@ struct Backend::Impl {
   // Texture memory budget (--gtav_native_texture_budget_mb): the descriptor-based eviction below only
   // runs when the heap is nearly full, and the open world reached ~23,000 cached textures (several
   // GB) before that: on a unified-memory Mac with 8 GB the whole system swapped.
+  // Linux (G350): MemAvailable in MB, 0 when unknown.
+  static uint32_t HostAvailableMb() {
+#if defined(__linux__)
+    FILE* f = std::fopen("/proc/meminfo", "r");
+    if (!f) return 0;
+    char line[256];
+    uint32_t mb = 0;
+    while (std::fgets(line, sizeof(line), f)) {
+      unsigned long kb = 0;
+      if (std::sscanf(line, "MemAvailable: %lu kB", &kb) == 1) {
+        mb = uint32_t(kb >> 10);
+        break;
+      }
+    }
+    std::fclose(f);
+    return mb;
+#else
+    return 0;
+#endif
+  }
+
   void EvictTexturesOverBudget() {
-    if (frame % 60) return;
-    // Low memory (iOS jetsam headroom): half the budgets, and anything idle for 30 frames may go.
+    // The scene transition runs at 1-2 fps, so the old 60-frame check let the texture cache grow
+    // for half a minute right when the 1 GB board has the least headroom. On Linux, watch
+    // MemAvailable and shrink every 5 frames while it is low.
     bool low_memory = false;
+#if defined(__linux__)
+    static uint32_t host_mb = 0;
+    static uint64_t host_checked = 0;
+    if (frame >= host_checked) {
+      host_mb = HostAvailableMb();
+      host_checked = frame + 5;
+    }
+    low_memory = host_mb > 0 && host_mb < 320;
+#endif
+    // Low memory (iOS jetsam headroom): half the budgets, and anything idle for 30 frames may go.
 #if GTAV_MOBILE && defined(__APPLE__)
     if (const int32_t low = REXCVAR_GET(gtav_native_low_memory_mb); low > 0)
-      low_memory = os_proc_available_memory() < (uint64_t(low) << 20);
+      low_memory = low_memory || os_proc_available_memory() < (uint64_t(low) << 20);
 #endif
+    const uint32_t evict_interval = low_memory ? 5 : 60;
+    if (frame % evict_interval) return;
     if (low_memory && low_memory_logs++ < 20)
       REXLOG_INFO("[native] low memory: caches shrink to half their budgets");
     const uint64_t min_idle = low_memory ? 30 : 120;
-    uint64_t budget = uint64_t(std::max(64, REXCVAR_GET(gtav_native_texture_budget_mb))) << 20;
+    uint64_t budget = uint64_t(std::max(16, REXCVAR_GET(gtav_native_texture_budget_mb))) << 20;
     if (low_memory) budget /= 2;
     uint64_t total = 0;
     for (const auto& [key, t] : textures)
@@ -2834,8 +2881,12 @@ struct Backend::Impl {
         if (bytes.empty()) return nullptr;
         return device->createShader(bytes.data(), bytes.size(), "main", RenderShaderFormat::SPIRV);
       };
-      auto test_vs = load("vs_6B5CD490AABAA095.spv");
-      auto test_ps = load("ps_D21565BE42231A0A.spv");
+      const char* test_vs_name = std::getenv("GTAV_TEST_VS");
+      const char* test_ps_name = std::getenv("GTAV_TEST_PS");
+      auto test_vs = load(test_vs_name ? test_vs_name : "vs_6B5CD490AABAA095.spv");
+      auto test_ps = load(test_ps_name ? test_ps_name : "ps_D21565BE42231A0A.spv");
+      REXLOG_INFO("[native] test pipeline files: vs={} ps={}", test_vs_name ? test_vs_name : "(default)",
+                  test_ps_name ? test_ps_name : "(default)");
       REXLOG_INFO("[native] test pipeline shaders: vs={} ps={}", test_vs != nullptr, test_ps != nullptr);
       if (test_vs && test_ps) {
         std::vector<RenderInputElement> test_elements;
@@ -2849,21 +2900,21 @@ struct Backend::Impl {
         }
         RenderInputSlot test_slots[2] = {RenderInputSlot(0, 36), RenderInputSlot(15, kDummyStride)};
         RenderSpecConstant test_specs[2];
-        auto make_test = [&](bool dummy_stream, bool blend) {
+        auto make_test = [&](bool dummy_stream, bool blend, RenderPipelineLayout* test_layout, bool no_inputs = false) {
           std::vector<RenderInputElement> elements;
           if (dummy_stream) {
             elements = test_elements;
-          } else {
+          } else if (!no_inputs) {
             elements.assign(test_elements.begin(), test_elements.begin() + 4);
           }
           RenderGraphicsPipelineDesc d;
-          d.pipelineLayout = layout.get();
+          d.pipelineLayout = test_layout;
           d.vertexShader = test_vs.get();
           d.pixelShader = test_ps.get();
-          d.inputElements = elements.data();
+          d.inputElements = elements.empty() ? nullptr : elements.data();
           d.inputElementsCount = uint32_t(elements.size());
-          d.inputSlots = dummy_stream ? test_slots : &test_slots[0];
-          d.inputSlotsCount = dummy_stream ? 2 : 1;
+          d.inputSlots = elements.empty() ? nullptr : (dummy_stream ? test_slots : &test_slots[0]);
+          d.inputSlotsCount = elements.empty() ? 0 : (dummy_stream ? 2 : 1);
           d.primitiveTopology = RenderPrimitiveTopology(5);
           d.cullMode = RenderCullMode(1);
           d.specConstantsCount = SpecConstants(2, test_specs);
@@ -2874,8 +2925,16 @@ struct Backend::Impl {
           auto pipeline = device->createGraphicsPipeline(d);
           return pipeline != nullptr;
         };
-        REXLOG_INFO("[native] test pipeline: full+copy={} full+blend={} small+copy={}", make_test(true, false),
-                    make_test(true, true), make_test(false, false));
+        REXLOG_INFO("[native] test pipeline base layout: full+copy={} full+blend={} small+copy={}",
+                    make_test(true, false, layout.get()), make_test(true, true, layout.get()),
+                    make_test(false, false, layout.get()));
+        if (layout_ssbo)
+          REXLOG_INFO("[native] test pipeline ssbo layout: full+copy={} full+blend={} small+copy={}",
+                      make_test(true, false, layout_ssbo.get()), make_test(true, true, layout_ssbo.get()),
+                      make_test(false, false, layout_ssbo.get()));
+        REXLOG_INFO("[native] test pipeline no-inputs: base={} ssbo={}",
+                    make_test(false, false, layout.get(), true),
+                    layout_ssbo ? make_test(false, false, layout_ssbo.get(), true) : false);
       }
     }
 
@@ -2958,7 +3017,7 @@ struct Backend::Impl {
       RenderPipelineLayoutBuilder cb;
       cb.begin(false, false);
       cb.addDescriptorSet(textures);
-      cb.addPushConstant(0, 0, 36, RenderShaderStageFlag::COMPUTE);
+      cb.addPushConstant(0, 0, 52, RenderShaderStageFlag::COMPUTE);  // + Origin/Tile (tiled writeback)
       cb.end();
       memory_layout = cb.create(device);
       memory_cs = device->createShader(g_native_resolve_memory_cs, sizeof(g_native_resolve_memory_cs),
@@ -4262,13 +4321,20 @@ struct Backend::Impl {
         }
       }
     }
-    if (!direct_pipeline) {
+    // G350 (Mali-G31): the fallback compiles hung the driver on the first scene's PSOs (the
+    // original creation returns null, the retry never comes back and the later draws fault).
+    // GTAV_NO_PIPELINE_RETRIES=1 keeps the failed pipeline and skips its draws instead.
+    static const bool no_pipeline_retries = std::getenv("GTAV_NO_PIPELINE_RETRIES") != nullptr;
+    static uint32_t retry_logged = 0;
+    if (!direct_pipeline && !no_pipeline_retries) {
       // Diagnostic: is the vertex input layout (32 padded attributes) what the driver rejects?
       RenderGraphicsPipelineDesc retry = desc;
       retry.inputElements = nullptr;
       retry.inputElementsCount = 0;
       retry.inputSlots = nullptr;
       retry.inputSlotsCount = 0;
+      if (retry_logged++ < 24)
+        REXLOG_INFO("[native] pipeline {:016X}: retry without vertex inputs", key);
       direct_pipeline = device->createGraphicsPipeline(retry);
       if (direct_pipeline)
         REXLOG_WARN("[native] pipeline {:016X} compiles only without vertex inputs", key);
@@ -4276,6 +4342,8 @@ struct Backend::Impl {
         retry = desc;
         retry.specConstantsCount = 0;
         retry.specConstants = nullptr;
+        if (retry_logged++ < 24)
+          REXLOG_INFO("[native] pipeline {:016X}: retry without specialization constants", key);
         direct_pipeline = device->createGraphicsPipeline(retry);
         if (direct_pipeline)
           REXLOG_WARN("[native] pipeline {:016X} compiles only without specialization constants", key);
@@ -4704,6 +4772,10 @@ struct Backend::Impl {
 
   void DrawImpl(RenderCommandList* list, const FramePacket& f, const DrawCommand& d, void*) {
     prof.Start();
+    // Isolation diagnostic: skip every native draw (clears/resolves still run) to tell a fault in
+    // the native renderer from one in the emulated GPU command processor.
+    static const bool skip_all_draws = std::getenv("GTAV_NATIVE_SKIP_ALL_DRAWS") != nullptr;
+    if (skip_all_draws) return;
     static const bool draw_dbg = std::getenv("GTAV_DRAWDBG") != nullptr;
     static uint32_t draw_dbg_n = 0;
     if (draw_dbg && draw_dbg_n < 60) {
@@ -4712,7 +4784,7 @@ struct Backend::Impl {
                   f.index, d.vs_hash, d.ps_hash, d.primitive, d.count, d.element_count, d.indexed);
     }
     static const bool trace_entry = std::getenv("GTAV_TRACE_ENTRY") != nullptr;
-    if (trace_entry && f.index >= 2900)
+    if (trace_entry && f.index >= 1800)
       REXLOG_INFO("[native] enter frame {} vs {:016X} ps {:016X} prim {} count {} elems {} idx {} t0 {:08X} ds {:08X}",
                   f.index, d.vs_hash, d.ps_hash, d.primitive, d.count, d.element_count, d.indexed,
                   d.render_targets[0], d.depth_stencil);
@@ -5470,7 +5542,11 @@ struct Backend::Impl {
       ring_frame = frame;
       ring_uploaded_buffer = nullptr;
     }
-    if (use_ssbo && ring_texture && ring_uploaded_buffer != shared.buffer) {
+    // G350 (Mali-G31): the ring-image mirror is only for the draws that read set 4 as the ring
+    // storage image (ring_mode 0/2). Copying the chunk while the draws read the same set 4 as an
+    // SSBO (ring_mode 1) faults the GPU (JOB_READ_FAULT, one submit later the queue is lost), so the
+    // mirror is made lazily, on the first draw of the frame that actually needs it.
+    if (use_ssbo && ring_mode != 1 && ring_texture && ring_uploaded_buffer != shared.buffer) {
       // Only the part of the chunk this frame can reference: copying all 64 MB every frame cost
       // seconds per frame. Sizes are the previous frame's (same draw order, same offsets).
       uint64_t used = std::max<uint64_t>(upload.last_max_used, 1u << 20);
@@ -5496,9 +5572,9 @@ struct Backend::Impl {
       static int ssbo_dbg = 0;
       if (ssbo_dbg < 12) {
         ssbo_dbg++;
-        REXLOG_INFO("[native] ssbo draw: vsc {:x}@{} psc {:x}@{} shared {:x}@{} same={}", uintptr_t(vsc.buffer),
-                    vsc.offset, uintptr_t(psc.buffer), psc.offset, uintptr_t(shared.buffer), shared.offset,
-                    vsc.buffer == shared.buffer && psc.buffer == shared.buffer);
+        REXLOG_INFO("[native] ssbo draw: chunk {} MB vsc {:x}@{} psc {:x}@{} shared {:x}@{} same={}", kUploadChunk >> 20,
+                    uintptr_t(vsc.buffer), vsc.offset, uintptr_t(psc.buffer), psc.offset, uintptr_t(shared.buffer),
+                    shared.offset, vsc.buffer == shared.buffer && psc.buffer == shared.buffer);
       }
     }
     auto& ds = draw_state;
@@ -6015,7 +6091,8 @@ struct Backend::Impl {
 
   // Writes `r` in its guest layout to the buffer at device address `gpu` (native_memory.hlsl).
   void WriteGuestLayout(RenderCommandList* list, ResolvedTexture& r, const GuestLayout& g, RenderBuffer* buffer,
-                        uint64_t gpu) {
+                        uint64_t gpu, uint32_t origin_x = 0, uint32_t origin_y = 0, uint32_t tile_w = 0,
+                        uint32_t tile_h = 0) {
     InvalidateDrawState();
     Transition(list, r.texture.get(), RenderTextureLayout::SHADER_READ);
     list->barriers(RenderBarrierStage::COMPUTE, RenderBufferBarrier(buffer, RenderBufferAccess::WRITE));
@@ -6026,10 +6103,12 @@ struct Backend::Impl {
     list->setComputePipelineLayout(memory_layout.get());
     list->setPipeline(memory_pipeline.get());
     list->setComputeDescriptorSet(texture_set.get(), 0);
-    uint32_t push[9] = {r.descriptor, r.width, r.height, g.pitch, uint32_t(gpu), uint32_t(gpu >> 32), g.bpp_log2,
-                        g.mode | g.endian << 8 | uint32_t(g.linear) << 16, std::bit_cast<uint32_t>(r.scale)};
+    const uint32_t tw = tile_w ? tile_w : r.width, th = tile_h ? tile_h : r.height;
+    uint32_t push[13] = {r.descriptor, r.width, r.height, g.pitch, uint32_t(gpu), uint32_t(gpu >> 32), g.bpp_log2,
+                         g.mode | g.endian << 8 | uint32_t(g.linear) << 16, std::bit_cast<uint32_t>(r.scale),
+                         tw, th, origin_x, origin_y};
     list->setComputePushConstants(0, push, 0, sizeof(push));
-    list->dispatch((r.width + 7) / 8, (r.height + 7) / 8, 1);
+    list->dispatch((tw + 7) / 8, (th + 7) / 8, 1);
   }
 
   // Device address of the guest-layout copy of the latest resolve to `address`, or 0 when there
@@ -6077,6 +6156,10 @@ struct Backend::Impl {
   struct Writeback {
     uint32_t address;
     uint64_t offset, size;
+    // Tiled writeback (a full-size resolve split to <=128x128): staging rows are pitch_aligned
+    // texels wide, the guest rows advance by `pitch`; `tiled` false keeps the plain memcpy.
+    uint32_t pitch, tile_w, tile_h, tile_x, tile_y, staging_pitch, bpp_log2;
+    bool tiled;
   };
   std::vector<Writeback> writebacks;
   bool writeback_resolves = false;  // set from --gtav_native=on in Init
@@ -6160,7 +6243,12 @@ struct Backend::Impl {
     // buffer is 1280x720 and the guest may read it, so GTAV_GUEST_WRITEBACK_ALL lifts the limit for
     // every resolve (the buffer below has room for a full 1280x720 RGBA8 = 3.7 MB).
     static const bool writeback_all = std::getenv("GTAV_GUEST_WRITEBACK_ALL") != nullptr;
-    const uint32_t max_texels = writeback_all ? (1280u * 720u) : kWritebackMaxTexels;
+    uint32_t max_texels = writeback_all ? (1280u * 720u) : kWritebackMaxTexels;
+    // GTAV_WRITEBACK_TEXELS=N: raise the ceiling for full-size surfaces without lifting it for
+    // every resolve (GTAV_GUEST_WRITEBACK_ALL on a 1 GB board ends in OOM). The presented front
+    // buffer rotates over three 1280x720 addresses, i.e. ~11 MB of guest pages total.
+    if (const char* limit = std::getenv("GTAV_WRITEBACK_TEXELS"))
+      max_texels = std::max(max_texels, uint32_t(std::strtoul(limit, nullptr, 10)));
     if (!memory_pipeline || r.width * r.height > max_texels) {
       static uint32_t why_logged = 0;
       if (why_logged++ < 6)
@@ -6187,7 +6275,8 @@ struct Backend::Impl {
       writeback_gpu = writeback_buffer->getDeviceAddress();
     }
     resolve_stamps[address].written_back = true;
-    if (defer_writebacks || (fetch_resolves && use_fetch_resolves)) {
+    const bool tiled = g.linear && r.width * r.height > kWritebackMaxTexels;
+    if (!tiled && (defer_writebacks || (fetch_resolves && use_fetch_resolves))) {
       // Written at the end of the frame (FlushWritebacks) instead of a compute dispatch here: each
       // was a compute encoder between two render passes (~25 a frame, ~1.8 ms of GPU gaps on the
       // M1). The CPU reads them after the frame's fence either way; a texture resolved again later
@@ -6207,25 +6296,60 @@ struct Backend::Impl {
         return;
       }
     }
+    if (tiled) {
+      // Full-size linear resolve: split into <=128x128 tiles, each its own compute dispatch and
+      // staging slot. 1280x720 RGBA8 = 60 tiles x 64 KB = 3.9 MB of the 8 MB staging buffer.
+      // Why: one 1280x720 CSResolveToMemory dispatch makes the Mali blob return DEVICE_LOST on
+      // every later submit (10^4 vkQueueSubmit failures), while the <=128x128 writebacks the
+      // exposure feedback uses are safe.
+      constexpr uint32_t kTile = 128;
+      uint32_t tiles = 0, skipped = 0;
+      for (uint32_t ty = 0; ty < r.height; ty += kTile) {
+        for (uint32_t tx = 0; tx < r.width; tx += kTile) {
+          const uint32_t cw = std::min(kTile, r.width - tx), ch = std::min(kTile, r.height - ty);
+          const uint32_t spitch = (cw + 31) & ~31u;
+          const uint64_t tsize = uint64_t(spitch) * ch << g.bpp_log2;
+          uint64_t off = (writeback_used + 255) & ~255ull;
+          if (off + tsize > kWritebackSize) {
+            skipped++;
+            continue;
+          }
+          writeback_used = off + tsize;
+          if (defer_writebacks || (fetch_resolves && use_fetch_resolves))
+            pending_writebacks.push_back({&r, address, off, g, tx, ty, cw, ch, spitch});
+          else
+            WriteGuestLayout(list, r, g, writeback_buffer.get(), writeback_gpu + off, tx, ty, cw, ch);
+          writebacks.push_back({address, off, tsize, g.pitch, cw, ch, tx, ty, spitch, g.bpp_log2, true});
+          tiles++;
+        }
+      }
+      static uint32_t tile_logged = 0;
+      if (tile_logged++ < 8)
+        REXLOG_INFO("[native] writeback tiled: {}x{} fmt {} -> {} tiles, {} skipped, used {} KB of {}", r.width,
+                    r.height, uint32_t(r.format), tiles, skipped, writeback_used >> 10, kWritebackSize >> 10);
+      return;
+    }
     uint64_t offset = (writeback_used + 255) & ~255ull;
     if (offset + g.size > kWritebackSize) return;
     writeback_used = offset + g.size;
     if (defer_writebacks || (fetch_resolves && use_fetch_resolves))
-      pending_writebacks.push_back({&r, address, offset, g});
+      pending_writebacks.push_back({&r, address, offset, g, 0, 0, 0, 0, 0});
     else
       WriteGuestLayout(list, r, g, writeback_buffer.get(), writeback_gpu + offset);
-    writebacks.push_back({address, offset, g.size});
+    writebacks.push_back({address, offset, g.size, 0, 0, 0, 0, 0, 0, 0, false});
   }
   struct PendingWriteback {
     ResolvedTexture* r;
     uint32_t address;
     uint64_t offset;
     GuestLayout g;
+    uint32_t tx, ty, tw, th, staging_pitch;  // 0 for a whole-surface writeback
   };
   std::vector<PendingWriteback> pending_writebacks;
   bool defer_writebacks = false;
   void FlushWritebacks(RenderCommandList* list) {
-    for (auto& p : pending_writebacks) WriteGuestLayout(list, *p.r, p.g, writeback_buffer.get(), writeback_gpu + p.offset);
+    for (auto& p : pending_writebacks)
+      WriteGuestLayout(list, *p.r, p.g, writeback_buffer.get(), writeback_gpu + p.offset, p.tx, p.ty, p.tw, p.th);
     pending_writebacks.clear();
   }
 
@@ -6488,6 +6612,9 @@ struct Backend::Impl {
   }
 
   void Resolve(RenderCommandList* list, const FramePacket& f, const ResolveCommand& rc) {
+    // Isolation diagnostic: skip every resolve (see GTAV_NATIVE_SKIP_ALL_DRAWS).
+    static const bool skip_all_resolves = std::getenv("GTAV_NATIVE_SKIP_ALL_RESOLVES") != nullptr;
+    if (skip_all_resolves) return;
     ScopedMs timer{t_resolve};
     fetch_cache.valid = false;
     slot_generation++;
@@ -6502,6 +6629,8 @@ struct Backend::Impl {
     auto surface = regs::Surface(r);
     RenderTarget* src = nullptr;
     bool depth_resolve = source >= 4;
+    static const bool skip_depth_resolves = std::getenv("GTAV_NATIVE_SKIP_DEPTH_RESOLVES") != nullptr;
+    if (depth_resolve && skip_depth_resolves) return;  // Mali blob segfaults in the depth-copy draw (rtrace frame 2447)
     if (!depth_resolve) {
       auto c = regs::Color(r, int(source));
       src = Target(c.base, uint32_t(c.format), false, surface.pitch, surface.msaa, dh);
@@ -6519,6 +6648,8 @@ struct Backend::Impl {
                                                                     : src->format;
     // A multisampled source is resolved by the hardware, which needs matching formats.
     if (!depth_resolve && src->msaa) dst_format = src->format;
+    static const bool skip_fmt43 = std::getenv("GTAV_NATIVE_SKIP_DST_FMT43") != nullptr;
+    if (skip_fmt43 && dst_format == RenderFormat::R16_FLOAT) return;  // Mali execution fault on R16F resolves (cand15 frame 2342)
     // Cube destinations get six faces, mip-chained ones their mips. These are written by the
     // copy shader; a multisampled source is first resolved into a single-sampled scratch target.
     bool cube = ((words[5] >> 9) & 3) == 3 && dw == dh;
@@ -6546,7 +6677,17 @@ struct Backend::Impl {
     std::memcpy(dst.fetch_words, words, sizeof(dst.fetch_words));
     if (depth_resolve) resolved_depth[base] = variant;
     StampResolve(base, dw, dh);
+    bool dst_new = false;
     if (!dst.texture) {
+      dst_new = true;
+      dst.created_frame = f.index;
+      if (std::getenv("GTAV_RESOLVE_TRACE")) {
+        std::fprintf(stderr,
+                     "[rtrace] frame %llu NEW-DST %ux%u fmt %u mips %u layers %u depth=%d shader_copy=%d subres=%d cube=%d\n",
+                     (unsigned long long)f.index, dw, dh, uint32_t(dst_format), mips, layers,
+                     depth_resolve ? 1 : 0, shader_copy ? 1 : 0, subresources ? 1 : 0, cube ? 1 : 0);
+        std::fflush(stderr);
+      }
       if (mips > 1 || layers > 1) {
         dst.texture = device->createTexture(RenderTextureDesc::Texture(
             RenderTextureDimension::TEXTURE_2D, Sz(dw, s), Sz(dh, s), 1, mips, layers, dst_format,
@@ -6603,6 +6744,18 @@ struct Backend::Impl {
     x2 = std::min(x2, x1 + (dw > px ? dw - px : 0));
     y2 = std::min(y2, y1 + (dh > py ? dh - py : 0));
     if (x2 <= x1 || y2 <= y1) return;
+    static const bool rtrace_on = std::getenv("GTAV_RESOLVE_TRACE") != nullptr;
+    auto rtrace = [&](const char* path) {
+      if (rtrace_on) {
+        std::fprintf(stderr,
+                     "[rtrace] frame %llu %s depth=%d msaa=%d shader_copy=%d subres=%d src %ux%u fmt %u -> dst %ux%u fmt %u rect %d,%d-%d,%d at %d,%d L%u F%u flags %X cube=%d\n",
+                     (unsigned long long)f.index, path, depth_resolve ? 1 : 0, src->msaa ? 1 : 0,
+                     shader_copy ? 1 : 0, subresources ? 1 : 0, src->width, src->height,
+                     uint32_t(src->format), dw, dh, uint32_t(dst_format), x1, y1, x2, y2, px, py,
+                     rc.dest_level, rc.dest_face, rc.flags, cube ? 1 : 0);
+        std::fflush(stderr);
+      }
+    };
     if (rc.has_rect && rc.has_point) {
       if (!depth_resolve) {
         auto c = regs::Color(r, int(source));
@@ -6618,6 +6771,33 @@ struct Backend::Impl {
                              uint32_t(src->format), src->msaa ? " msaa" : "", x1, y1, x2, y2, base, dw, dh,
                              uint32_t(dst_format), px, py, rc.dest_level, rc.dest_face, rc.flags,
                              writeback_resolves && !depth_resolve ? " +writeback" : "");
+    static const bool skip_new = std::getenv("GTAV_NATIVE_SKIP_NEW_RESOLVE") != nullptr;
+    if (skip_new && dst.created_frame == f.index && shader_copy) {
+      if (rtrace_on) {
+        std::fprintf(stderr, "[rtrace] frame %llu SKIP-NEW dst %ux%u rect %d,%d-%d,%d\n",
+                     (unsigned long long)f.index, dw, dh, x1, y1, x2, y2);
+        std::fflush(stderr);
+      }
+      return;
+    }
+    static const bool skip_young_big = std::getenv("GTAV_NATIVE_SKIP_YOUNG_RESOLVE") != nullptr;
+    if (skip_young_big && shader_copy && dst.created_frame + 120 >= f.index) {
+      if (rtrace_on) {
+        std::fprintf(stderr, "[rtrace] frame %llu SKIP-YOUNG-BIG dst %ux%u created %llu rect %d,%d-%d,%d\n",
+                     (unsigned long long)f.index, dw, dh, (unsigned long long)dst.created_frame, x1, y1, x2, y2);
+        std::fflush(stderr);
+      }
+      return;
+    }
+    static const bool skip_partial = std::getenv("GTAV_NATIVE_SKIP_PARTIAL_RESOLVE") != nullptr;
+    if (skip_partial && shader_copy && (x2 - x1 < int32_t(dw) || y2 - y1 < int32_t(dh))) {
+      if (rtrace_on) {
+        std::fprintf(stderr, "[rtrace] frame %llu SKIP-PARTIAL%s dst %ux%u rect %d,%d-%d,%d\n",
+                     (unsigned long long)f.index, dst_new ? "-NEW" : "", dw, dh, x1, y1, x2, y2);
+        std::fflush(stderr);
+      }
+      return;
+    }
     uint32_t src_descriptor = src->descriptor;
     if (shader_copy && !depth_resolve && src->msaa) {
       RenderTarget& scratch = MsaaScratch(src);
@@ -6631,6 +6811,7 @@ struct Backend::Impl {
     bool in_pass = false;
     if (shader_copy && !depth_resolve && s == 1.0f &&
         FetchResolve(list, r, src, int(source), dst, dst_format, x1, y1, x2, y2, px, py)) {
+      rtrace("fetch");
       in_pass = true;  // copied inside the source's render pass, which goes on
       if (seqdiag) {
         seq_note += fmt::format(" [in-pass #{}{} after {} draws, pass:", fetch_candidates - 1,
@@ -6643,6 +6824,7 @@ struct Backend::Impl {
       }
     } else if (shader_copy && !depth_resolve && compute_resolves && !dumping && dst.storage_index != ~0u && s == 1.0f &&
                dst.mips == 1 && dst.layers == 1 && rc.dest_level == 0 && rc.dest_face == 0) {
+      rtrace("compute");
       float scale = (IsFixed16(src->format) ? 32.0f : 1.0f) / (IsFixed16(dst_format) ? 32.0f : 1.0f);
       bool encode_7e3 = IsFixed10(uint32_t(regs::Color(r, int(source)).format)) && src->float_data;
       ComputeResolve(list, src, src_descriptor, dst, x1, y1, x2, y2, px, py, scale, encode_7e3 ? 1 : 0);
@@ -6650,17 +6832,23 @@ struct Backend::Impl {
                (x2 - x1) * (y2 - y1) >= uint32_t(REXCVAR_GET(gtav_native_skip_resolves))) {
       // timing experiment only: the destination keeps stale contents
     } else if (shader_copy) {
+      rtrace("shader");
+      if (flush_list && (dst.created_frame == f.index || (f.index && dst.created_frame == f.index - 1)))
+        flush_list(list);
       RenderPipeline* resolve_pipeline =
           depth_resolve ? depth_copy_pipeline.get() : ResolvePipeline(dst_format);
       if (!resolve_pipeline) return;  // this device cannot compile the resolve shader for the format
+      rtrace("shader-pipe-ok");
       if (src_descriptor == src->descriptor)
         Transition(list, src->texture.get(),
                  depth_resolve ? RenderTextureLayout::DEPTH_READ : RenderTextureLayout::SHADER_READ);
       Transition(list, dst.texture.get(), RenderTextureLayout::COLOR_WRITE);
+      rtrace("shader-transitions");
       // A copy over the whole destination need not load its old contents first.
       const bool whole = px == 0 && py == 0 && x2 - x1 >= dw && y2 - y1 >= dh && rc.dest_face == 0 &&
                          rc.dest_level == 0 && dst.discard_framebuffer && REXCVAR_GET(gtav_native_resolve_discard);
       list->setFramebuffer(whole ? dst.discard_framebuffer.get() : ResolveFramebuffer(dst, rc.dest_face, rc.dest_level));
+      rtrace("shader-fb");
       PassBegin("resolve copy");
       if (pass_times) PassStamp(list, fmt::format("resolve copy {}x{}", x2 - x1, y2 - y1));
       pass_end = "resolve copy";
@@ -6689,13 +6877,17 @@ struct Backend::Impl {
       int32_t push[6] = {int32_t(src_descriptor), 0, sx1 - spx, sy1 - spy, 0, mode};
       std::memcpy(&push[4], &scale, 4);
       list->setGraphicsPushConstants(0, push, 0, sizeof(push));
+      rtrace("shader-pre-draw");
       list->drawInstanced(3, 1, 0, 0);
+      rtrace("shader-post-draw");
     } else if (src->msaa) {
+      rtrace("msaa-hw");
       Transition(list, src->texture.get(), RenderTextureLayout::RESOLVE_SOURCE);
       Transition(list, dst.texture.get(), RenderTextureLayout::RESOLVE_DEST);
       RenderRect rect{int32_t(x1), int32_t(y1), int32_t(x2), int32_t(y2)};
       list->resolveTextureRegion(dst.texture.get(), px, py, src->texture.get(), &rect);
     } else {
+      rtrace("copy");
       Transition(list, src->texture.get(), RenderTextureLayout::COPY_SOURCE);
       Transition(list, dst.texture.get(), RenderTextureLayout::COPY_DEST);
       RenderBox box{int32_t(x1), int32_t(y1), int32_t(x2), int32_t(y2), 0, 1};
@@ -6703,6 +6895,7 @@ struct Backend::Impl {
                               RenderTextureCopyLocation::Subresource(src->texture.get()), px, py, 0, &box);
     }
     if (!in_pass) Transition(list, dst.texture.get(), RenderTextureLayout::SHADER_READ);
+    rtrace("post-branch");
     if (writeback_resolves && !depth_resolve) QueueWriteback(list, dst, base);
     if (dumping) {
       dump_log += fmt::format("resolve #{} target {} flags={:X} src={} -> {:08X} L{} F{} {}x{} rect={}:{},{}-{},{} point={}:{},{} "
@@ -6794,6 +6987,9 @@ bool Backend::Init(RenderDevice* device) {
   (void)stack_configured;
 #endif
   return impl_->Init(device);
+}
+void Backend::SetFlushCallback(std::function<void(plume::RenderCommandList*)> cb) {
+  impl_->flush_list = std::move(cb);
 }
 bool Backend::SpirvListed(const std::string& name) { return g_spirv_preload.Listed(name); }
 
@@ -7214,8 +7410,18 @@ void Backend::FrameComplete(uint32_t slot) {
     const uint8_t* data = static_cast<const uint8_t*>(p.writeback_buffer->map());
     for (const auto& w : p.writebacks)
       if (uint8_t* guest = mem->TranslatePhysical(w.address)) {
-        std::memcpy(guest, data + w.offset, w.size);
-        write_watch::Touch(w.address, w.size);  // a physical-view write: no fault to see it
+        if (!w.tiled) {
+          std::memcpy(guest, data + w.offset, w.size);
+          write_watch::Touch(w.address, w.size);  // a physical-view write: no fault to see it
+        } else {
+          const uint32_t bpp = 1u << w.bpp_log2;
+          for (uint32_t row = 0; row < w.tile_h; row++) {
+            const uint64_t gaddr = w.address + (uint64_t(w.tile_y + row) * w.pitch + w.tile_x) * bpp;
+            std::memcpy(guest + (gaddr - w.address), data + w.offset + uint64_t(row) * w.staging_pitch * bpp,
+                        uint64_t(w.tile_w) * bpp);
+            write_watch::Touch(uint32_t(gaddr), uint64_t(w.tile_w) * bpp);
+          }
+        }
       }
     p.writeback_buffer->unmap();
     p.writebacks.clear();

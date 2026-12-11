@@ -201,6 +201,11 @@ class Renderer {
       index = guest_swaps_.front();
       guest_swaps_.pop_front();
     }
+    // Before the renderer is ready (device and swap chain creation take about a second on a cold
+    // start) there is nothing to wait for: holding the guest for the 1 s bound let it start two
+    // frames ahead, and when the renderer could not catch up that turned into 1 fps for the whole
+    // run. Submit()'s kMaxQueuedFrames already bounds how far the guest can run.
+    if (!ready_.load(std::memory_order_acquire)) return;
     auto start = std::chrono::steady_clock::now();
     bool waited = false, timed_out = false;
     {
@@ -523,8 +528,13 @@ class Renderer {
                                               (REXCVAR_GET(gtav_native_hidden) ? SDL_WINDOW_HIDDEN : 0));
           }
           if (r->window_) {
-            SDL_ShowWindow(r->window_);
-            SDL_RaiseWindow(r->window_);
+            // --gtav_native_hidden: keep the window unmapped. The blob WSI loses the device on the
+            // first visible present; hiding it lets the renderer record/submit frames (and write
+            // the front resolve back) without any window on screen.
+            if (!REXCVAR_GET(gtav_native_hidden)) {
+              SDL_ShowWindow(r->window_);
+              SDL_RaiseWindow(r->window_);
+            }
             // Let SDL process the compositor's xdg_surface.configure (the window is otherwise never
             // mapped, even though the WSI layer commits buffers to its surface).
             for (int i = 0; i < 100; i++) {
@@ -620,12 +630,17 @@ class Renderer {
                   caps.bufferDeviceAddress, caps.presentWait);
     }
     queue_cmd_ = device_->createCommandQueue(plume::RenderCommandListType::DIRECT);
+    // The blob Wayland present blocks for about a second while the window is covered, and plume
+    // holds the queue's mutex across vkQueuePresentKHR: on the submission queue that stalled every
+    // frame's fence (Retire() waited ~1 s, the guest fell to 1 fps). The device offers two queues
+    // in the graphics family; present on the second one, so its mutex is independent.
+    present_queue_ = device_->createCommandQueue(plume::RenderCommandListType::DIRECT);
     // Give the compositor time to deliver the dma-buf format feedback for the new window before the
     // WSI layer needs it: an empty feedback list fails the first swapchain creation.
     SDL_Delay(500);
     // Init steps are logged: a cold first boot after a rebuild sometimes never got past here.
     REXLOG_INFO("[native] init: queue created, creating the swap chain");
-    swapchain_ = queue_cmd_->createSwapChain(
+    swapchain_ = present_queue_->createSwapChain(
         plume::RenderSwapChainDesc(
 #if defined(__APPLE__) || defined(__ANDROID__)
             render_window_,
@@ -649,6 +664,19 @@ class Renderer {
     CreateFramebuffers();
     REXLOG_INFO("[native] init: framebuffers created, backend init");
     backend_ok_ = backend_.Init(device_.get());
+    if (std::getenv("GTAV_FLUSH_NEW_FB")) {
+      backend_.SetFlushCallback([this](plume::RenderCommandList* l) {
+        l->end();
+        const plume::RenderCommandList* lists = l;
+        auto* fence = fences_[slot_].get();
+        submitter_.Push([this, lists, fence] {
+          const plume::RenderCommandList* l = lists;
+          queue_cmd_->executeCommandLists(&l, 1, nullptr, 0, nullptr, 0, fence);
+        });
+        queue_cmd_->waitForCommandFence(fence);
+        l->begin();
+      });
+    }
     REXLOG_INFO("[native] init: done");
     if (!backend_ok_) REXLOG_ERROR("[native] backend init failed; showing clear color only");
     return true;
@@ -686,8 +714,8 @@ class Renderer {
       std::lock_guard lock(present_mutex_);
       swapchain_.reset();  // destroys the old VkSurface before one is made on the window again
       render_window_ = now;
-      swapchain_ = queue_cmd_->createSwapChain(plume::RenderSwapChainDesc(render_window_, kSwapchainFormat,
-                                                                          kSwapchainBuffers));
+      swapchain_ = present_queue_->createSwapChain(plume::RenderSwapChainDesc(render_window_, kSwapchainFormat,
+                                                                              kSwapchainBuffers));
       swapchain_->setVsyncEnabled(vsync_);
     }
     if (!swapchain_->resize()) {  // retried in a second
@@ -998,24 +1026,123 @@ class Renderer {
     std::deque<std::function<void()>> jobs_;
     bool started_ = false, busy_ = false;
   } submitter_;
-  std::mutex present_mutex_;
+
+  // Presents run on a thread of their own: with the window covered, the blob Wayland WSI blocks
+  // vkQueuePresentKHR for about a second. On the submit thread that blocked every later frame's
+  // fence too (the render thread then waited ~1 s in Retire()), so the whole game ran at 1 fps.
+  // The GPU work and its fence are submitted first and do not depend on the present returning.
+  class Presenter {
+   public:
+    void Push(std::function<void()> job) {
+      std::lock_guard lock(mutex_);
+      if (!started_) {
+        started_ = true;
+        std::thread([this] { Run(); }).detach();
+      }
+      jobs_.push_back(std::move(job));
+      cv_.notify_all();
+    }
+    void Drain() {
+      std::unique_lock lock(mutex_);
+      cv_.wait(lock, [this] { return jobs_.empty() && !busy_; });
+    }
+
+   private:
+    void Run() {
+      for (;;) {
+        std::function<void()> job;
+        {
+          std::unique_lock lock(mutex_);
+          cv_.wait(lock, [this] { return !jobs_.empty(); });
+          job = std::move(jobs_.front());
+          jobs_.pop_front();
+          busy_ = true;
+        }
+        job();
+        {
+          std::lock_guard lock(mutex_);
+          busy_ = false;
+        }
+        cv_.notify_all();
+      }
+    }
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    std::deque<std::function<void()>> jobs_;
+    bool started_ = false, busy_ = false;
+  } presenter_;
+
+  // A present that has been running for this long is stuck on the compositor (the window is
+  // covered): skip acquiring and presenting until it returns, but keep recording and submitting
+  // the frames so the guest and the GPU fences are not paced by the WSI.
+  static uint64_t NowNs() {
+    return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        std::chrono::steady_clock::now().time_since_epoch())
+                        .count());
+  }
+
+  bool PresentStuck() const {
+    if (!present_in_flight_.load(std::memory_order_acquire)) return false;
+    const uint64_t start = present_start_ns_.load(std::memory_order_acquire);
+    const uint64_t now = NowNs();
+    return start != 0 && now > start && now - start > 100000000ull;  // 100 ms
+  }
+
+  std::timed_mutex present_mutex_;  // try_lock_for: a blocked present must not stall the frame
+  std::atomic<bool> present_in_flight_{false}, present_failed_{false};
+  std::atomic<uint64_t> present_start_ns_{0}, present_retry_ns_{0};
 
   void RetireAll() {
     submitter_.Drain();
+    presenter_.Drain();  // a covered window can make this wait for the WSI's present timeout
     for (uint32_t i = 0; i < Backend::kFramesInFlight; i++) Retire((slot_ + i) % Backend::kFramesInFlight);
+  }
+
+  // A window the compositor has fully covered (the Arch-R launcher stays fullscreen on top after
+  // it starts the game, or the handheld's screen is off) gets no frame callbacks. The blob Wayland
+  // WSI then blocks vkAcquireNextImageKHR/vkQueuePresentKHR for about a second per frame, and the
+  // guest's bounded swap wait turns that into 1 fps. Skip the swap chain while the window is
+  // invisible: the frame is still recorded and submitted, so its GPU work, fences and writebacks
+  // complete; only the copy into the window waits for the window to be visible again.
+  bool WindowOccluded() const {
+#if defined(__linux__) && !defined(__ANDROID__)
+    return window_ != nullptr && (SDL_GetWindowFlags(window_) &
+                                  (SDL_WINDOW_HIDDEN | SDL_WINDOW_MINIMIZED | SDL_WINDOW_OCCLUDED)) != 0;
+#else
+    return false;
+#endif
+  }
+
+  // The frame's guest memory is fully read (copied) once it has been recorded: from here on the
+  // guest may reuse it. Signalled before the swap chain, which can block for a second when the
+  // window is covered (see WindowOccluded). Present() returns false when it did not record.
+  void MarkRecorded(uint64_t index) {
+    {
+      std::lock_guard lock(recorded_mutex_);
+      if (recorded_through_ <= index) recorded_through_ = index + 1;
+      render_state_ = 2;
+    }
+    recorded_cv_.notify_all();
   }
 
   // Two frames in flight: frame N+1 is recorded while the GPU runs frame N, so a frame costs
   // max(record, GPU) instead of record + GPU. Shot and dump frames are waited for at once.
-  void Present(const FramePacket& frame) {
-    if (vsync_ != REXCVAR_GET(gtav_native_vsync)) {  // switched from the menu
+  // Returns false if the frame was not recorded (minimized/background).
+  bool Present(const FramePacket& frame) {
+    // GTAV_NATIVE_OFFSCREEN_CAPTURE=1: the front-buffer resolves and their CPU writeback need no
+    // swap chain. Record and submit the frame as usual but never acquire/present. This is the
+    // capture path on the G350, where the blob WSI intermittently refuses vkCreateSwapchainKHR
+    // and an empty swap chain used to return before Backend::Execute (so no resolves, no PPM).
+    static const bool offscreen_capture = std::getenv("GTAV_NATIVE_OFFSCREEN_CAPTURE") != nullptr;
+    if (!offscreen_capture && vsync_ != REXCVAR_GET(gtav_native_vsync)) {  // switched from the menu
       vsync_ = REXCVAR_GET(gtav_native_vsync);
       submitter_.Drain();
+      presenter_.Drain();
       std::lock_guard lock(present_mutex_);
       swapchain_->setVsyncEnabled(vsync_);
     }
 #ifdef __ANDROID__
-    if (!SurfaceReady()) return;
+    if (!SurfaceReady()) return false;
 #endif
 #if defined(__APPLE__) && TARGET_OS_IPHONE
     // iOS stops an app that submits GPU work in the background: no frames until it is back, and
@@ -1026,11 +1153,26 @@ class Renderer {
         ios_drained_.store(true, std::memory_order_release);
         REXLOG_INFO("[native] app in the background: rendering paused");
       }
-      return;
+      return false;
     }
 #endif
-    if (swapchain_->needsResize()) {
+    if (!offscreen_capture && present_failed_.exchange(false, std::memory_order_acq_rel)) {
+      // A covered/suspended surface makes vkQueuePresentKHR fail without releasing its image, so
+      // the swap chain runs out of images. Recreate it; while the window stays hidden this is
+      // retried at most once a second (present_retry_ns_), and immediately once it is visible.
+      REXLOG_INFO("[native] present failed: recreating the swap chain");
+      RetireAll();
+#if !defined(_WIN32)
+      if (window_) { SDL_RaiseWindow(window_); SDL_ShowWindow(window_); }  // G350: unmapped window never gets a configure ack, swapchain creation keeps failing
+#endif
+      if (!swapchain_->resize()) framebuffers_.clear();
+      CreateFramebuffers();
+    }
+    if (!offscreen_capture && swapchain_->needsResize()) {
       RetireAll();  // also drains the submit thread
+#if !defined(_WIN32)
+      if (window_) { SDL_RaiseWindow(window_); SDL_ShowWindow(window_); }
+#endif
       if (!swapchain_->resize()) {
         framebuffers_.clear();
 #ifdef __ANDROID__
@@ -1040,7 +1182,33 @@ class Renderer {
       }
       CreateFramebuffers();
     }
-    if (swapchain_->isEmpty()) return;  // minimized
+    if (swapchain_->isEmpty() && !offscreen_capture) {
+      // G350: swapchain creation at Init can lose the Wayland configure race (surface never
+      // mapped, vkCreateSwapchainKHR -3 forever). needsResize() stays false after a failed
+      // resize (size already recorded), so retry resize+raise here once a second.
+      const uint64_t now_ns = NowNs();
+      if (now_ns >= present_retry_ns_.load(std::memory_order_acquire)) {
+        present_retry_ns_.store(now_ns + 1000000000ull, std::memory_order_release);
+        RetireAll();
+#if !defined(_WIN32)
+        if (window_) { SDL_RaiseWindow(window_); SDL_ShowWindow(window_); }
+#endif
+        if (swapchain_->resize()) CreateFramebuffers();
+      }
+      return false;  // minimized
+    }
+    const bool covered = WindowOccluded();
+    const bool stuck = PresentStuck();
+    const uint64_t retry_ns = present_retry_ns_.load(std::memory_order_acquire);
+    const bool retry_later = retry_ns != 0 && NowNs() < retry_ns;
+    const bool occluded = covered || stuck || retry_later;
+    static bool was_occluded = false;
+    if (occluded != was_occluded) {
+      was_occluded = occluded;
+      REXLOG_INFO("[native] presenting {}: {}", occluded ? "paused" : "resumed",
+                  occluded ? (covered ? "window covered" : stuck ? "present stalled" : "present retry")
+                           : "window visible");
+    }
     const uint32_t slot = slot_;
     auto wait_start = std::chrono::steady_clock::now();
     Retire(slot);
@@ -1154,6 +1322,10 @@ class Renderer {
     auto record_end = std::chrono::steady_clock::now();
     if (gpu_timed_[slot]) list_->writeTimestamp(gpu_times_[slot].get(), 1);
     list_->end();
+    // The frame is recorded: its guest memory may be reused now. Do this before the swap chain,
+    // whose WSI can block for ~1 s while the window is covered.
+    FenceCopiesRecorded(frame.index);
+    MarkRecorded(frame.index);
     {
       const plume::RenderCommandList* main = list_;
       submitter_.Push([this, main] {
@@ -1165,10 +1337,15 @@ class Renderer {
     uint32_t image = 0;
     list_ = present_lists_[slot].get();
     list_->begin();
-    bool acquired;
-    {
-      std::lock_guard lock(present_mutex_);
-      acquired = swapchain_->acquireTexture(acquires_[slot].get(), &image);
+    bool acquired = false;
+    if (!occluded && !offscreen_capture) {
+      // A covered window gets no compositor frame callbacks, and the blob WSI then blocks the
+      // acquire (or a present still holding the mutex) for about a second. Give up quickly and
+      // render this frame without presenting; the next frame retries (the window may have become
+      // visible). 2 ms is well above a normal acquire and below a 30 fps frame.
+      std::unique_lock lock(present_mutex_, std::defer_lock);
+      if (lock.try_lock_for(std::chrono::milliseconds(2)))
+        acquired = swapchain_->acquireTextureNoSemaphore(&image, 2000000ull);
     }
 #ifdef __ANDROID__
     if (!acquired) surface_lost_ = true;  // (VK_ERROR_SURFACE_LOST_KHR): SurfaceReady rebuilds it
@@ -1184,7 +1361,7 @@ class Renderer {
       });
       in_flight_[slot] = true;
       slot_ = (slot + 1) % Backend::kFramesInFlight;
-      return;
+      return true;
     }
     auto acquire_end = std::chrono::steady_clock::now();
     plume::RenderTexture* target = swapchain_->getTexture(image);
@@ -1276,21 +1453,39 @@ class Renderer {
     list_->end();
     if (backend_ok_) backend_.EndFrame(slot);
     const plume::RenderCommandList* lists = list_;
-    plume::RenderCommandSemaphore* wait = acquires_[slot].get();
     plume::RenderCommandSemaphore* signal = release_[image].get();
     plume::RenderCommandFence* fence = fences_[slot].get();
-    submitter_.Push([this, lists, wait, signal, fence, image] {
-      plume::RenderCommandSemaphore* w = wait;
+    // No wait on the acquire semaphore: the image was acquired synchronously above, and the blob
+    // Wayland WSI signals that semaphore only on a compositor frame callback (~1 s while the
+    // window is covered). Waiting on it held the frame's fence, so Retire() stalled the renderer.
+    submitter_.Push([this, lists, signal, fence, image] {
       plume::RenderCommandSemaphore* sg = signal;
       const plume::RenderCommandList* l = lists;
-      queue_cmd_->executeCommandLists(&l, 1, &w, 1, &sg, 1, fence);
-      std::lock_guard lock(present_mutex_);
-      bool presented = swapchain_->present(image, &sg, 1);
-      static std::atomic<uint32_t> present_log{0};
-      uint32_t n = present_log.fetch_add(1, std::memory_order_relaxed);
-      if (n < 12 || (!presented && n < 64)) {
-        REXLOG_INFO("[native] present image {} result {} (#{})", image, presented, n);
-      }
+      queue_cmd_->executeCommandLists(&l, 1, nullptr, 0, &sg, 1, fence);
+      // The fence above is signalled by the GPU work; the present may block on the compositor
+      // for a second when the window is covered, so it must not hold up the submit queue.
+      presenter_.Push([this, image, sg] {
+        std::lock_guard lock(present_mutex_);
+        present_start_ns_.store(uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                             std::chrono::steady_clock::now().time_since_epoch())
+                                             .count()),
+                                std::memory_order_release);
+        present_in_flight_.store(true, std::memory_order_release);
+        plume::RenderCommandSemaphore* sem = sg;
+        bool presented = swapchain_->present(image, &sem, 1);
+        present_in_flight_.store(false, std::memory_order_release);
+        if (!presented) {
+          present_failed_.store(true, std::memory_order_release);
+          present_retry_ns_.store(NowNs() + 1000000000ull, std::memory_order_release);
+        } else {
+          present_retry_ns_.store(0, std::memory_order_release);
+        }
+        static std::atomic<uint32_t> present_log{0};
+        uint32_t n = present_log.fetch_add(1, std::memory_order_relaxed);
+        if (n < 12 || (!presented && n < 64)) {
+          REXLOG_INFO("[native] present image {} result {} (#{})", image, presented, n);
+        }
+      });
     });
     auto submit_end = std::chrono::steady_clock::now();
     auto present_end = submit_end;
@@ -1332,6 +1527,7 @@ class Renderer {
       }
       if (shot) WriteShot(frame.index, ab_slot_phase_[slot]);
     }
+    return true;
   }
 
   // GTAV_NATIVE_SHOT_DIR (+ GTAV_SHOT_SECS, default 10): periodic PPM captures of the native
@@ -1446,6 +1642,7 @@ class Renderer {
       space_cv_.notify_all();
       return;
     }
+    ready_.store(true, std::memory_order_release);
     uint64_t presented = 0;
     for (;;) {
       FramePacket frame;
@@ -1464,15 +1661,12 @@ class Renderer {
       ApplyFenceCopies(frame);
       Validate(frame);
       AbStep(presented);
-      Present(frame);
-      AbRecord(presented);
-      FenceCopiesRecorded(frame.index);
-      render_state_ = 2;
-      {
-        std::lock_guard lock(recorded_mutex_);
-        recorded_through_ = frame.index + 1;  // its guest memory has been read
+      if (!Present(frame)) {
+        // Not recorded (minimized/background): clear the capture state and release the swap wait.
+        FenceCopiesRecorded(frame.index);
+        MarkRecorded(frame.index);
       }
-      recorded_cv_.notify_all();
+      AbRecord(presented);
       {
         std::lock_guard lock(mutex_);
         Recycle(std::move(frame));
@@ -1511,7 +1705,7 @@ class Renderer {
   };
   AbStats ab_[2];
   int ab_phase_ = -1;  // -1: off or warming up
-  int ab_slot_phase_[Backend::kFramesInFlight] = {-1, -1};
+  int ab_slot_phase_[Backend::kFramesInFlight] = {-1};  // FIF=1 on G350: only {-1} (size-agnostic fill would need both)
   std::string ab_spec_, ab_name_, ab_values_[2];
   std::chrono::steady_clock::time_point ab_last_;
   uint64_t ab_frames_ = 0;
@@ -1570,7 +1764,7 @@ class Renderer {
   std::condition_variable cv_, space_cv_;  // frame queued / queue has room
   std::deque<FramePacket> queue_;
   std::vector<FramePacket> spare_;  // presented/dropped packets, emptied, for TakeSpare
-  std::atomic<bool> started_{false}, failed_{false};
+  std::atomic<bool> started_{false}, failed_{false}, ready_{false};
   std::atomic<uint64_t> last_noted_{0}, render_frame_{0};
   std::atomic<int> render_state_{0};
   std::mutex swap_mutex_, recorded_mutex_;
@@ -1614,7 +1808,7 @@ class Renderer {
 #endif
   std::unique_ptr<plume::RenderInterface> interface_;
   std::unique_ptr<plume::RenderDevice> device_;
-  std::unique_ptr<plume::RenderCommandQueue> queue_cmd_;
+  std::unique_ptr<plume::RenderCommandQueue> queue_cmd_, present_queue_;
   std::unique_ptr<plume::RenderSwapChain> swapchain_;
   std::unique_ptr<plume::RenderCommandList> lists_[Backend::kFramesInFlight];
   std::unique_ptr<DeferredCommandList> deferred_;  // --gtav_native_record_thread

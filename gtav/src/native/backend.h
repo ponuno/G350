@@ -11,6 +11,7 @@
 #include <plume_render_interface.h>
 
 #include <cstdint>
+#include <functional>
 #include <vector>
 #include <memory>
 #include <string>
@@ -30,6 +31,8 @@ class Backend {
   Backend();
   ~Backend();
   bool Init(plume::RenderDevice* device);
+  // Optional: end+submit+wait+begin the list being recorded (G350/Mali flush between segments).
+  void SetFlushCallback(std::function<void(plume::RenderCommandList*)> cb);
   // <name> (e.g. "ps_<HASH>.spv") was in the SPIR-V folder read at start-up (no disk access).
   static bool SpirvListed(const std::string& name);
 
@@ -42,7 +45,7 @@ class Backend {
   // frame leaves for after its fence (uploads, deferred frees, resolve writebacks) is kept per
   // slot: BeginFrame(slot) before Execute, EndFrame(slot) once the command list is recorded, and
   // FrameComplete(slot) after that slot's fence passed (and before its next BeginFrame).
-  static constexpr uint32_t kFramesInFlight = 2;
+  static constexpr uint32_t kFramesInFlight = 1;  // G350/Mali: recording N+1 while N executes crashes libmali at vkCmdDraw (descriptor mutation race)
   void BeginFrame(uint32_t slot);
   void EndFrame(uint32_t slot);
   void FrameComplete(uint32_t slot);

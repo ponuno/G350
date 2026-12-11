@@ -219,6 +219,9 @@ using PPCFunc = void(PPCContext& ctx, uint8_t* base);
 #define REX_XSTRINGIFY(x) #x
 #define REX_STRINGIFY(x) REX_XSTRINGIFY(x)
 #define REX_FUNC(x) void x([[maybe_unused]] PPCContext& __restrict ctx, uint8_t* base)
+
+// Generated code uses REX_FATAL for unresolved control flow.
+#define REX_FATAL(...) ppc_trap(ctx, base, 0)
 #define REX_EXTERN(x) extern "C" REX_FUNC(x)
 
 struct PPCFuncMapping {
