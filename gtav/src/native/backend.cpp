@@ -2729,7 +2729,13 @@ struct Backend::Impl {
       if (t.stencil_view) dead_views.push_back(std::move(t.stencil_view));
       if (t.alias_fb) dead_framebuffers.push_back(std::move(t.alias_fb));
       dead_textures.push_back(std::move(t.texture));
-      targets.erase(it);
+      // Do NOT erase the entry: other structures (msaa_aliases, tile bookkeeping) hold RenderTarget
+      // pointers into this map, and a dangling pointer crashed the blob's vkCmdDraw. Leave an empty
+      // shell; Target() recreates the texture when the guest names this surface again, and every
+      // draw path already skips a target whose texture is null.
+      t.descriptor = 0;
+      t.stencil_descriptor = 0;
+      t.written = 0;
       released++;
     }
     // Framebuffers reference the freed textures: retire the whole cache (it rebuilds per pass).
