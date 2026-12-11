@@ -7591,11 +7591,28 @@ RenderTexture* Backend::Execute(const FramePacket& f, RenderCommandList* list, u
   s.lost_pipeline = s.lost_vs = s.lost_ps = 0;
   s.pipeline_wait_ms = 0;
   s.lost_first.clear();
-  if (f.index % 150 == 0)
+  if (f.index % 150 == 0) {
+    uint64_t rss_kb = 0, avail_mb = 0, heap_live_mb = 0, heap_arena_mb = 0;
+#if defined(__linux__)
+    if (FILE* fp = std::fopen("/proc/self/status", "r")) {
+      char line[256];
+      while (std::fgets(line, sizeof(line), fp))
+        if (std::sscanf(line, "VmRSS: %lu kB", &rss_kb) == 1) break;
+      std::fclose(fp);
+    }
+    avail_mb = Impl::HostAvailableMb();
+#endif
+#if defined(__GLIBC__)
+    if (struct mallinfo2 mi = mallinfo2(); mi.arena)
+      heap_live_mb = uint64_t(mi.uordblks) >> 20, heap_arena_mb = uint64_t(mi.arena) >> 20;
+#endif
     REXLOG_INFO("[native] replay frame {}: {} drawn, {} skipped, {} new pipelines ({} total), {} texture uploads, "
-                "{} targets, {} resolve targets, descriptors {} used / {} free, {} textures cached",
+                "{} targets, {} resolve targets, descriptors {} used / {} free, {} textures cached, rss {} MB, avail {} MB, "
+                "heap {} MB live / {} MB arena",
                 f.index, s.stat_draws, s.stat_skipped, s.stat_pipelines_created, s.pipelines.size(), s.stat_textures,
-                s.targets.size(), s.resolved.size(), s.next_descriptor, s.free_descriptors.size(), s.textures.size());
+                s.targets.size(), s.resolved.size(), s.next_descriptor, s.free_descriptors.size(), s.textures.size(),
+                rss_kb >> 10, avail_mb, heap_live_mb, heap_arena_mb);
+  }
   if (g_last_draws_on) {
     if (FILE* fp = std::fopen(LogPath("lastdraws.txt").c_str(), "w")) {
       for (const std::string& line : g_last_draws) std::fprintf(fp, "%s\n", line.c_str());
@@ -7783,7 +7800,8 @@ void Backend::FrameComplete(uint32_t slot) {
   // Pss_Shmem), so cold pages can be pushed into zram with MADV_PAGEOUT and faulted back on use.
   // Page out one slice per interval, rotating over the whole mapping, so hot pages stay resident.
   static const char* pageout_mb = std::getenv("GTAV_GUEST_PAGEOUT_MB");
-  if (pageout_mb && impl_->frame % 30 == 0) {
+  const uint32_t pageout_interval = Impl::HostAvailableMb() < 320 ? 5 : 30;
+  if (pageout_mb && impl_->frame % pageout_interval == 0) {
     static uintptr_t begin = 0, end = 0, cursor = 0;
     if (!begin) {
       if (FILE* f = std::fopen("/proc/self/maps", "r")) {
@@ -7826,7 +7844,10 @@ void Backend::FrameComplete(uint32_t slot) {
 #if defined(__GLIBC__)
   // glibc keeps freed arena pages for the process; the renderer allocates and frees per frame, so
   // hand the empty pages back to the kernel periodically (measured ~10-20 MB on the 1 GB board).
-  if (impl_->frame % 120 == 0) malloc_trim(0);
+  // Under memory pressure (the world transition) every few frames instead of every 120: at 1-2 fps
+  // 120 frames is over a minute, which is exactly when the board runs out.
+  const bool low_mem = Impl::HostAvailableMb() < 320;
+  if (impl_->frame % (low_mem ? 5 : 60) == 0) malloc_trim(0);
 #endif
   if (auto& labels = impl_->pass_labels[slot]; !labels.empty()) {
     auto& s = *impl_;
