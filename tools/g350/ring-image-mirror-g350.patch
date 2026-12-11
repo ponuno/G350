@@ -1,0 +1,15 @@
+--- a/gtav/src/native/backend.cpp
++++ b/gtav/src/native/backend.cpp
+@@ -5532,7 +5532,12 @@
+       ring_frame = frame;
+       ring_uploaded_buffer = nullptr;
+     }
+-    if (use_ssbo && ring_texture && ring_uploaded_buffer != shared.buffer) {
++    // G350 (Mali-G31): the ring-image mirror is only for the draws that read set 4 as the ring
++    // storage image (ring_mode 0/2). Copying the chunk while the draws read the same set 4 as an
++    // SSBO (ring_mode 1) faults the GPU (JOB_READ_FAULT, one submit later the queue is lost), so
++    // the mirror is made lazily, on the first draw of the frame that actually needs it.
++    if (use_ssbo && ring_mode != 1 && ring_texture && ring_uploaded_buffer != shared.buffer) {
+       // Only the part of the chunk this frame can reference: copying all 64 MB every frame cost
+       // seconds per frame. Sizes are the previous frame's (same draw order, same offsets).
+       uint64_t used = std::max<uint64_t>(upload.last_max_used, 1u << 20);
