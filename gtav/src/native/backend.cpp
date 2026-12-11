@@ -3401,11 +3401,15 @@ struct Backend::Impl {
         REXLOG_INFO("[native] depth target base {:03X} pitch {} msaa {} float24 {}", base, pitch, msaa, format);
       format = 0;
     }
-    uint64_t key = uint64_t(base) | uint64_t(format) << 12 | uint64_t(depth) << 16 | uint64_t(pitch) << 17 |
-                   uint64_t(msaa) << 31;
+    uint64_t key = uint64_t(base) | uint64_t(format) << 12 | uint64_t(depth) << 16 | uint64_t(msaa) << 31;
     auto& t = targets[key];
     t.last_frame = frame;
-    if (t.texture && t.height >= height) return &t;
+    // Not keyed by pitch: under predicated tiling the guest names the same surface at several
+    // pitches across frames, and a pitch-keyed cache allocated a fresh ~3 MB target for each name
+    // every frame during the world transition (45 targets, ~150 MB a frame, the OOM peak). Grow the
+    // one target to the widest pitch seen; draws/scissors still use their own pitch.
+    if (t.texture && t.width >= pitch && t.height >= height) return &t;
+    const uint32_t width = std::max({pitch, t.width, 16u});
     // The guest never states a surface height. GTA V renders its 720p targets with predicated
     // tiling (EDRAM holds only a tile of them), but D3D-level draws arrive once for the whole
     // surface, so targets are full size: at least 720 lines, never limited by EDRAM.
@@ -3443,7 +3447,7 @@ struct Backend::Impl {
     }
     t = RenderTarget{};
     t.format = depth ? kDepthFormat : ColorFormat(regs::ColorFormat(format));
-    t.width = std::max(pitch, 16u);
+    t.width = width;
     t.height = height;
     t.msaa = msaa;
     t.depth = depth;
