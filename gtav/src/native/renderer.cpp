@@ -681,7 +681,8 @@ class Renderer {
         // Wait bounded, log and stop flushing this frame instead.
         const bool done = queue_cmd_->waitForCommandFenceTimeout(fence, 2000000000ull);
         if (!done) {
-          REXLOG_ERROR("[native] flush segment unfinished after 2 s (GPU job lost?); skipping further flushes this frame");
+          REXLOG_ERROR("[native] flush segment unfinished after 2 s (GPU job lost?); last draw: {}; skipping further flushes this frame",
+                       Backend::LastDrawInfo());
           flush_broken_ = true;
           return;
         }

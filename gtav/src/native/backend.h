@@ -35,6 +35,8 @@ class Backend {
   void SetFlushCallback(std::function<void(plume::RenderCommandList*)> cb);
   // <name> (e.g. "ps_<HASH>.spv") was in the SPIR-V folder read at start-up (no disk access).
   static bool SpirvListed(const std::string& name);
+  // One-line description of the last draw issued (for the device-lost log).
+  static const std::string& LastDrawInfo();
 
   // Records the frame into `list`. Returns the texture holding the guest front buffer (in
   // SHADER_READ layout) and its descriptor index, or nullptr when the frame has none yet.

@@ -30,6 +30,10 @@
 #include <map>
 #if defined(__GLIBC__)
 #include <malloc.h>  // malloc_trim: return the frame's freed arena pages to the kernel
+#include <sys/mman.h>
+#ifndef MADV_PAGEOUT
+#define MADV_PAGEOUT 21  // push cold guest pages (a /dev/shm mapping) into zram
+#endif
 #endif
 #include <tuple>
 #include <chrono>
@@ -407,6 +411,9 @@ std::atomic<uint32_t> g_diag_mode{kDiagOff};
 // that kills it; this leaves the last frame's draws on disk at the moment of the crash.
 std::vector<std::string> g_last_draws;
 bool g_last_draws_on = std::getenv("GTAV_LASTDRAWS") != nullptr;
+// Always-updated one-line description of the last issued draw: logged when the GPU is lost, so the
+// failing draw is known without a per-draw flush (which the flush path cannot support).
+std::string g_last_draw_info;
 
 REXCVAR_DEFINE_INT32(gtav_native_diag_all, 0, "GTAV",
                      "Diagnostic: apply this F11 mode to every draw (3 = flat pixel shader; for GPU-cost A/B)");
@@ -5007,6 +5014,20 @@ struct Backend::Impl {
     // the native renderer from one in the emulated GPU command processor.
     static const bool skip_all_draws = std::getenv("GTAV_NATIVE_SKIP_ALL_DRAWS") != nullptr;
     if (skip_all_draws) return;
+    // Bisecting JOB_READ_FAULT by render target: GTAV_ONLY_TARGET=<hex> keeps one target base,
+    // GTAV_SKIP_TARGET=<hex> drops it (both compare the guest colour-0 base).
+    static const uint32_t only_target = [] {
+      const char* e = std::getenv("GTAV_ONLY_TARGET");
+      return e ? uint32_t(std::strtoul(e, nullptr, 16)) : 0u;
+    }();
+    static const uint32_t skip_target = [] {
+      const char* e = std::getenv("GTAV_SKIP_TARGET");
+      return e ? uint32_t(std::strtoul(e, nullptr, 16)) : 0u;
+    }();
+    if (only_target || skip_target) {
+      const uint32_t tbase = d.render_targets[0];
+      if ((only_target && tbase != only_target) || (skip_target && tbase == skip_target)) return;
+    }
     static const bool draw_dbg = std::getenv("GTAV_DRAWDBG") != nullptr;
     static uint32_t draw_dbg_n = 0;
     if (draw_dbg && draw_dbg_n < 60) {
@@ -5105,17 +5126,24 @@ struct Backend::Impl {
       }
     }
     static const bool push_addresses = std::getenv("GTAV_PUSH_ADDRESSES") != nullptr;
-    const bool addr = push_addresses || !(offsets || ring_mode);
+    // GTAV_FORCE_OFFSETS=1: never use device addresses, even for shaders without the offset patch
+    // (diagnostic for JOB_READ_FAULT: the address path reads a guest-derived pointer the GPU cannot
+    // map; the offset path reads the ring image instead).
+    static const bool force_offsets = std::getenv("GTAV_FORCE_OFFSETS") != nullptr;
+    const bool addr = !force_offsets && (push_addresses || !(offsets || ring_mode));
     static const bool trace_draws = std::getenv("GTAV_TRACE_DRAWS") != nullptr;
     if (trace_draws)
-      REXLOG_INFO("[native] trace frame {} vs {:016X} ps {:016X} mode {} count {} prim {} target {:08X}", f.index,
-                  d.vs_hash, d.ps_hash, ring_mode, d.count, d.primitive, d.render_targets[0]);
+      REXLOG_INFO("[native] trace frame {} vs {:016X} ps {:016X} mode {} addr {} count {} prim {} target {:08X}", f.index,
+                  d.vs_hash, d.ps_hash, ring_mode, addr, d.count, d.primitive, d.render_targets[0]);
     if (g_last_draws_on) {
       g_last_draws.push_back(fmt::format("frame {} vs {:016X} ps {:016X} mode {} count {} prim {} target {:08X}",
                                          f.index, d.vs_hash, d.ps_hash, ring_mode, d.count, d.primitive,
                                          d.render_targets[0]));
       if (g_last_draws.size() > 256) g_last_draws.erase(g_last_draws.begin(), g_last_draws.begin() + 64);
     }
+    g_last_draw_info = fmt::format("frame {} vs {:016X} ps {:016X} mode {} addr {} count {} prim {} target {:08X}",
+                                   f.index, d.vs_hash, d.ps_hash, ring_mode, addr, d.count, d.primitive,
+                                   d.render_targets[0]);
     static const bool skip_dbg = std::getenv("GTAV_SKIPDBG") != nullptr;
     static uint32_t skip_dbg_n = 0;
     auto skip_draw = [&](const char* why) {
@@ -5965,6 +5993,18 @@ struct Backend::Impl {
       list->drawIndexedInstanced(d.count, 1, first_index, d.base_vertex - int32_t(snap_first), 0);
     } else {
       list->drawInstanced(d.count, 1, d.start - snap_first, 0);
+    }
+    // GTAV_FLUSH_EVERY_DRAW=1: end+submit+wait after every draw and log it, so the last logged draw
+    // before a GPU fault is the one whose bindings are invalid (the fault itself is asynchronous).
+    if (flush_list && std::getenv("GTAV_FLUSH_EVERY_DRAW") != nullptr) {
+      static uint32_t flush_draw_n = 0;
+      if (flush_draw_n < 8192) {
+        flush_draw_n++;
+        REXLOG_INFO("[native] flush after draw {}: frame {} vs {:016X} ps {:016X} count {} index {} targets {} depth {}",
+                    flush_draw_n, (unsigned long long)f.index, d.vs_hash, d.ps_hash, d.count, d.indexed, count,
+                    depth != nullptr);
+      }
+      flush_list(list);
     }
     if (draw_dbg && draw_dbg_n <= 60) {
       REXLOG_INFO("[native] drawdbg issued frame {} vs {:016X} ps {:016X} count {} index {}", f.index, d.vs_hash,
@@ -7250,6 +7290,7 @@ void Backend::SetFlushCallback(std::function<void(plume::RenderCommandList*)> cb
   impl_->flush_list = std::move(cb);
 }
 bool Backend::SpirvListed(const std::string& name) { return g_spirv_preload.Listed(name); }
+const std::string& Backend::LastDrawInfo() { return g_last_draw_info; }
 
 RenderTexture* Backend::Execute(const FramePacket& f, RenderCommandList* list, uint32_t* front_descriptor) {
   auto& s = *impl_;
@@ -7622,6 +7663,50 @@ Backend::FrameStats Backend::LastStats() const {
 
 void Backend::FrameComplete(uint32_t slot) {
   auto& p = impl_->parked[slot];
+  // Patch A (g350-lod): the guest RAM is a shared /dev/shm mapping (that is why it shows as
+  // Pss_Shmem), so cold pages can be pushed into zram with MADV_PAGEOUT and faulted back on use.
+  // Page out one slice per interval, rotating over the whole mapping, so hot pages stay resident.
+  static const char* pageout_mb = std::getenv("GTAV_GUEST_PAGEOUT_MB");
+  if (pageout_mb && impl_->frame % 30 == 0) {
+    static uintptr_t begin = 0, end = 0, cursor = 0;
+    if (!begin) {
+      if (FILE* f = std::fopen("/proc/self/maps", "r")) {
+        char line[512];
+        uintptr_t best = 0, best_len = 0;
+        while (std::fgets(line, sizeof(line), f)) {
+          if (!std::strstr(line, "xenia_memory")) continue;
+          unsigned long a = 0, b = 0;
+          if (std::sscanf(line, "%lx-%lx", &a, &b) == 2 && b > a && b - a > best_len) {
+            best = a;
+            best_len = b - a;
+          }
+        }
+        std::fclose(f);
+        // The guest RAM is the largest of these mappings; the others are small bookkeeping areas.
+        if (best) {
+          begin = best;
+          end = best + best_len;
+          cursor = begin;
+        }
+      }
+      if (begin) REXLOG_INFO("[native] guest pager: mapping {:x}-{:x} ({} MB)", begin, end, (end - begin) >> 20);
+    }
+    if (begin) {
+      const size_t slice = size_t(std::max(1, std::atoi(pageout_mb))) << 20;
+      uintptr_t a = cursor;
+      size_t len = size_t(end - a);
+      if (len > slice) len = slice;
+      if (len) {
+        if (madvise(reinterpret_cast<void*>(a), len, MADV_PAGEOUT) == 0) {
+          static uint32_t logged = 0;
+          if (logged++ % 20 == 0)
+            REXLOG_INFO("[native] guest pager: paged out {} MB at {:x} (of {} MB)", len >> 20, a, (end - begin) >> 20);
+        }
+      }
+      cursor = a + len;
+      if (cursor >= end) cursor = begin;
+    }
+  }
 #if defined(__GLIBC__)
   // glibc keeps freed arena pages for the process; the renderer allocates and frees per frame, so
   // hand the empty pages back to the kernel periodically (measured ~10-20 MB on the 1 GB board).
