@@ -1816,6 +1816,9 @@ struct Backend::Impl {
   uint32_t next_descriptor = kFirstTextureDescriptor;
   uint32_t descriptor_overflow_logged = 0;
   std::vector<uint32_t> free_descriptors;
+  // Descriptors freed mid-frame (LRU eviction): reusable only after the frame's fence, so the
+  // frame's in-flight flush segments keep reading the slots they were recorded with.
+  std::vector<uint32_t> cooldown_descriptors;
   UploadRing upload;
   uint64_t frame = 0;
 
@@ -2706,10 +2709,11 @@ struct Backend::Impl {
       auto it = textures.find(key);
       CachedTexture& t = it->second;
       if (t.descriptor >= kFirstTextureDescriptor) {
-        if constexpr (Backend::kFramesInFlight == 1)
-          free_descriptors.push_back(t.descriptor);
-        else
-          pending_free_descriptors.push_back(t.descriptor);
+        // Cooldown, not free: the frame's earlier flush segments may still be executing (or the
+        // fence wait failed on a lost device) — a slot reused this frame would overwrite what a
+        // live job reads (descriptor mutation race, GPU bus fault). Drain at the next frame's
+        // Execute, after its fence passed.
+        cooldown_descriptors.push_back(t.descriptor);
         freed2++;
       }
       if (t.view) dead_views.push_back(std::move(t.view));
@@ -6955,7 +6959,7 @@ struct Backend::Impl {
       // resolves; faults are asynchronous, so without the sync only a range is known).
       if (flush_list && std::getenv("GTAV_FLUSH_EVERY_RESOLVE") != nullptr) {
         static uint32_t flush_every_n = 0;
-        if (flush_every_n < 2048) {
+        if (flush_every_n < 2048 || flush_every_n % 100 == 0) {
           flush_every_n++;
           REXLOG_INFO("[native] flush after resolve: frame {} dst {}x{} fmt {} seq {}",
                       (unsigned long long)f.index, dw, dh, uint32_t(dst_format), flush_every_n);
@@ -7103,6 +7107,10 @@ RenderTexture* Backend::Execute(const FramePacket& f, RenderCommandList* list, u
   s.last_vs.valid = s.last_ps.valid = false;  // upload memory is per frame
   s.fetch_cache.valid = false;
   s.slot_generation++;
+  // Descriptors freed mid-frame (LRU eviction) become reusable: the fence wait in Present()
+  // (Retire) guaranteed the previous frame's segments finished before this frame records.
+  s.free_descriptors.insert(s.free_descriptors.end(), s.cooldown_descriptors.begin(), s.cooldown_descriptors.end());
+  s.cooldown_descriptors.clear();
   s.EvictTextures();
   s.EvictRectCache();
   s.InvalidateDrawState();

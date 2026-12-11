@@ -666,6 +666,7 @@ class Renderer {
     backend_ok_ = backend_.Init(device_.get());
     if (std::getenv("GTAV_FLUSH_NEW_FB")) {
       backend_.SetFlushCallback([this](plume::RenderCommandList* l) {
+        if (flush_broken_) return;  // a segment already failed to finish: the device is suspect
         l->end();
         const plume::RenderCommandList* lists = l;
         auto* fence = fences_[slot_].get();
@@ -673,7 +674,15 @@ class Renderer {
           const plume::RenderCommandList* l = lists;
           queue_cmd_->executeCommandLists(&l, 1, nullptr, 0, nullptr, 0, fence);
         });
-        queue_cmd_->waitForCommandFence(fence);
+        // A Mali job that hit a GPU fault never signals its fence; waiting forever turned the
+        // renderer into a zombie (swap waits timing out, the guest running ahead, then a crash).
+        // Wait bounded, log and stop flushing this frame instead.
+        const bool done = queue_cmd_->waitForCommandFenceTimeout(fence, 2000000000ull);
+        if (!done) {
+          REXLOG_ERROR("[native] flush segment unfinished after 2 s (GPU job lost?); skipping further flushes this frame");
+          flush_broken_ = true;
+          return;
+        }
         l->begin();
       });
     }
@@ -1090,6 +1099,9 @@ class Renderer {
 
   std::timed_mutex present_mutex_;  // try_lock_for: a blocked present must not stall the frame
   std::atomic<bool> present_in_flight_{false}, present_failed_{false};
+  // A flush segment's fence failed to signal within the bounded wait: stop flushing (submitting
+  // more segments) for the rest of the frame, and clear at the next Present.
+  std::atomic<bool> flush_broken_{false};
   std::atomic<uint64_t> present_start_ns_{0}, present_retry_ns_{0};
 
   void RetireAll() {
@@ -1129,6 +1141,7 @@ class Renderer {
   // max(record, GPU) instead of record + GPU. Shot and dump frames are waited for at once.
   // Returns false if the frame was not recorded (minimized/background).
   bool Present(const FramePacket& frame) {
+    flush_broken_.store(false, std::memory_order_release);
     // GTAV_NATIVE_OFFSCREEN_CAPTURE=1: the front-buffer resolves and their CPU writeback need no
     // swap chain. Record and submit the frame as usual but never acquire/present. This is the
     // capture path on the G350, where the blob WSI intermittently refuses vkCreateSwapchainKHR
