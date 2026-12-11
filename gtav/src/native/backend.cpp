@@ -6120,6 +6120,11 @@ struct Backend::Impl {
                       depth != nullptr, d.index_address, d.index_size, streams);
         }
         flush_list(list);
+        // flush_list ends the command list, submits, waits and begins a new one: every binding
+        // (pipeline layout, pipeline, descriptor sets, vertex buffers, viewports) is gone, while the
+        // cached DrawState still says they are bound. Without this the next draw skips setPipeline
+        // and crashes in setGraphicsDescriptorSet on a null pipeline layout.
+        InvalidateDrawState();
       }
     }
     if (draw_dbg && draw_dbg_n <= 60) {
@@ -7228,8 +7233,10 @@ struct Backend::Impl {
       // timing experiment only: the destination keeps stale contents
     } else if (shader_copy) {
       rtrace("shader");
-      if (flush_list && (dst.created_frame == f.index || (f.index && dst.created_frame == f.index - 1)))
+      if (flush_list && (dst.created_frame == f.index || (f.index && dst.created_frame == f.index - 1))) {
         flush_list(list);
+        InvalidateDrawState();  // the flush ended and restarted the list: all bindings are gone
+      }
       RenderPipeline* resolve_pipeline =
           depth_resolve ? depth_copy_pipeline.get() : ResolvePipeline(dst_format);
       if (!resolve_pipeline) return;  // this device cannot compile the resolve shader for the format
@@ -7293,6 +7300,7 @@ struct Backend::Impl {
                       (unsigned long long)f.index, dw, dh, uint32_t(dst_format), flush_every_n);
         }
         flush_list(list);
+        InvalidateDrawState();  // the flush ended and restarted the list: all bindings are gone
       }
     } else if (src->msaa) {
       rtrace("msaa-hw");
