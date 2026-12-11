@@ -89,7 +89,7 @@ index 1384fe9..3ff79fe 100644
 +
 +#endif  // TARGET_OS_IPHONE
 diff --git a/plume_render_interface.h b/plume_render_interface.h
-index 2048557..d74e32e 100644
+index 2048557..459d78e 100644
 --- a/plume_render_interface.h
 +++ b/plume_render_interface.h
 @@ -98,6 +98,13 @@ namespace plume {
@@ -129,7 +129,21 @@ index 2048557..d74e32e 100644
  
          // Concrete implementation shortcuts.
          inline void barriers(RenderBarrierStages stages, const RenderBufferBarrier &barrier) {
-@@ -241,6 +257,8 @@ namespace plume {
+@@ -203,6 +219,13 @@ namespace plume {
+         virtual std::unique_ptr<RenderSwapChain> createSwapChain(const RenderSwapChainDesc &desc) = 0;
+         virtual void executeCommandLists(const RenderCommandList **commandLists, uint32_t commandListCount, RenderCommandSemaphore **waitSemaphores = nullptr, uint32_t waitSemaphoreCount = 0, RenderCommandSemaphore **signalSemaphores = nullptr, uint32_t signalSemaphoreCount = 0, RenderCommandFence *signalFence = nullptr) = 0;
+         virtual void waitForCommandFence(RenderCommandFence *fence) = 0;
++        // G350 (Mali blob): a job that hit a GPU fault may never signal its fence; wait bounded and
++        // report, so the renderer can log and continue instead of hanging the thread forever.
++        virtual bool waitForCommandFenceTimeout(RenderCommandFence *fence, uint64_t timeout) {
++            (void)fence;
++            (void)timeout;
++            return false;
++        }
+ 
+         // Concrete implementation shortcuts.
+         inline void executeCommandLists(const RenderCommandList *commandList, RenderCommandFence *signalFence = nullptr) {
+@@ -241,6 +264,8 @@ namespace plume {
          virtual std::unique_ptr<RenderCommandSemaphore> createCommandSemaphore() = 0;
          virtual std::unique_ptr<RenderFramebuffer> createFramebuffer(const RenderFramebufferDesc &desc) = 0;
          virtual std::unique_ptr<RenderQueryPool> createQueryPool(uint32_t queryCount) = 0;
@@ -223,7 +237,7 @@ index ad63e0e..2ad1ad4 100644
          RenderFramebufferDesc() = default;
  
 diff --git a/plume_vulkan.cpp b/plume_vulkan.cpp
-index 4fdc4bf..75d4bac 100644
+index 4fdc4bf..01e5653 100644
 --- a/plume_vulkan.cpp
 +++ b/plume_vulkan.cpp
 @@ -11,7 +11,16 @@
@@ -864,7 +878,22 @@ index 4fdc4bf..75d4bac 100644
          if (res != VK_SUCCESS) {
              fprintf(stderr, "vkWaitForFences failed with error code 0x%X.\n", res);
              return;
-@@ -3914,6 +4237,14 @@ namespace plume {
+@@ -3675,6 +3998,14 @@ namespace plume {
+         vkResetFences(device->vk, 1, &interfaceFence->vk);
+     }
+ 
++    bool VulkanCommandQueue::waitForCommandFenceTimeout(RenderCommandFence *fence, uint64_t timeout) {
++        assert(fence != nullptr);
++
++        VulkanCommandFence *interfaceFence = static_cast<VulkanCommandFence *>(fence);
++        const VkResult res = vkWaitForFences(device->vk, 1, &interfaceFence->vk, VK_TRUE, timeout);
++        return res == VK_SUCCESS;
++    }
++
+     // VulkanPool
+ 
+     VulkanPool::VulkanPool(VulkanDevice *device, const RenderPoolDesc &desc) {
+@@ -3914,6 +4245,14 @@ namespace plume {
              featuresChain = &portabilityFeatures;
          }
  
@@ -879,7 +908,7 @@ index 4fdc4bf..75d4bac 100644
          VkPhysicalDeviceRayTracingPipelineFeaturesKHR rayTracingPipelineFeatures = {};
          VkPhysicalDeviceAccelerationStructureFeaturesKHR accelerationStructureFeatures = {};
          const bool rayTracingFound = (supportedOptionalExtensions.find(VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME) != supportedOptionalExtensions.end()) && (supportedOptionalExtensions.find(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME) != supportedOptionalExtensions.end());
-@@ -3931,6 +4262,7 @@ namespace plume {
+@@ -3931,6 +4270,7 @@ namespace plume {
          deviceFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
          deviceFeatures.pNext = featuresChain;
          vkGetPhysicalDeviceFeatures2(physicalDevice, &deviceFeatures);
@@ -887,7 +916,7 @@ index 4fdc4bf..75d4bac 100644
  
          // Check for properties.
          if (rayTracingFound) {
-@@ -4001,6 +4333,15 @@ namespace plume {
+@@ -4001,6 +4341,15 @@ namespace plume {
              createDeviceChain = &portabilityFeatures;
          }
  
@@ -903,7 +932,7 @@ index 4fdc4bf..75d4bac 100644
          // Retrieve the information for the queue families.
          uint32_t queueFamilyCount = 0;
          vkGetPhysicalDeviceQueueFamilyProperties(physicalDevice, &queueFamilyCount, nullptr);
-@@ -4092,6 +4433,22 @@ namespace plume {
+@@ -4092,6 +4441,22 @@ namespace plume {
              }
          }
  
@@ -926,7 +955,7 @@ index 4fdc4bf..75d4bac 100644
          VmaVulkanFunctions vmaFunctions = {};
          vmaFunctions.vkGetInstanceProcAddr = vkGetInstanceProcAddr;
          vmaFunctions.vkGetDeviceProcAddr = vkGetDeviceProcAddr;
-@@ -4120,6 +4477,11 @@ namespace plume {
+@@ -4120,6 +4485,11 @@ namespace plume {
          allocatorInfo.pVulkanFunctions = &vmaFunctions;
          allocatorInfo.instance = renderInterface->instance;
          allocatorInfo.vulkanApiVersion = renderInterface->appInfo.apiVersion;
@@ -938,7 +967,7 @@ index 4fdc4bf..75d4bac 100644
  
          res = vmaCreateAllocator(&allocatorInfo, &allocator);
          if (res != VK_SUCCESS) {
-@@ -4203,12 +4565,22 @@ namespace plume {
+@@ -4203,12 +4573,22 @@ namespace plume {
          return std::make_unique<VulkanSampler>(this, desc);
      }
  
@@ -963,7 +992,7 @@ index 4fdc4bf..75d4bac 100644
      }
  
      std::unique_ptr<RenderPipeline> VulkanDevice::createRaytracingPipeline(const RenderRaytracingPipelineDesc &desc, const RenderPipeline *previousPipeline) {
-@@ -4255,6 +4627,10 @@ namespace plume {
+@@ -4255,6 +4635,10 @@ namespace plume {
          return std::make_unique<VulkanQueryPool>(this, queryCount);
      }
  
@@ -974,7 +1003,7 @@ index 4fdc4bf..75d4bac 100644
      void VulkanDevice::setBottomLevelASBuildInfo(RenderBottomLevelASBuildInfo &buildInfo, const RenderBottomLevelASMesh *meshes, uint32_t meshCount, bool preferFastBuild, bool preferFastTrace) {
          assert(meshes != nullptr);
          assert(meshCount > 0);
-@@ -4463,6 +4839,11 @@ namespace plume {
+@@ -4463,6 +4847,11 @@ namespace plume {
      void VulkanDevice::release() {
          nullBuffer = nullptr; // force destruction before destroying allocator
  
@@ -986,7 +1015,7 @@ index 4fdc4bf..75d4bac 100644
          if (allocator != VK_NULL_HANDLE) {
              vmaDestroyAllocator(allocator);
              allocator = VK_NULL_HANDLE;
-@@ -4495,7 +4876,27 @@ namespace plume {
+@@ -4495,7 +4884,27 @@ namespace plume {
  #else
      VulkanInterface::VulkanInterface() {
  #endif
@@ -1014,7 +1043,7 @@ index 4fdc4bf..75d4bac 100644
          if (res != VK_SUCCESS) {
              fprintf(stderr, "volkInitialize failed with error code 0x%X.\n", res);
              return;
-@@ -4666,6 +5067,26 @@ namespace plume {
+@@ -4666,6 +5075,26 @@ namespace plume {
          return instance != nullptr;
      }
  
@@ -1042,7 +1071,7 @@ index 4fdc4bf..75d4bac 100644
  
  #if defined(PLUME_SDL2_VULKAN_ENABLED)
 diff --git a/plume_vulkan.h b/plume_vulkan.h
-index 1d36b12..e39bd43 100644
+index 1d36b12..aa52b62 100644
 --- a/plume_vulkan.h
 +++ b/plume_vulkan.h
 @@ -255,6 +255,7 @@ namespace plume {
@@ -1109,7 +1138,15 @@ index 1d36b12..e39bd43 100644
          void checkActiveRenderPass();
          void endActiveRenderPass();
          void setDescriptorSet(VkPipelineBindPoint bindPoint, const VulkanPipelineLayout *pipelineLayout, const RenderDescriptorSet *descriptorSet, uint32_t setIndex);
-@@ -404,9 +424,11 @@ namespace plume {
+@@ -377,6 +397,7 @@ namespace plume {
+         std::unique_ptr<RenderSwapChain> createSwapChain(const RenderSwapChainDesc &desc) override;
+         void executeCommandLists(const RenderCommandList **commandLists, uint32_t commandListCount, RenderCommandSemaphore **waitSemaphores, uint32_t waitSemaphoreCount, RenderCommandSemaphore **signalSemaphores, uint32_t signalSemaphoreCount, RenderCommandFence *signalFence) override;
+         void waitForCommandFence(RenderCommandFence *fence) override;
++        bool waitForCommandFenceTimeout(RenderCommandFence *fence, uint64_t timeout) override;
+     };
+ 
+     struct VulkanPool : RenderPool {
+@@ -404,9 +425,11 @@ namespace plume {
  
      struct VulkanDevice : RenderDevice {
          VkDevice vk = VK_NULL_HANDLE;
@@ -1121,7 +1158,7 @@ index 1d36b12..e39bd43 100644
          VmaAllocator allocator = VK_NULL_HANDLE;
          uint32_t queueFamilyIndices[3] = {};
          std::vector<VulkanQueueFamily> queueFamilies;
-@@ -416,6 +438,7 @@ namespace plume {
+@@ -416,6 +439,7 @@ namespace plume {
          VkPhysicalDeviceSampleLocationsPropertiesEXT sampleLocationProperties = {};
          std::unique_ptr<RenderBuffer> nullBuffer;
          bool loadStoreOpNoneSupported = false;
@@ -1129,7 +1166,7 @@ index 1d36b12..e39bd43 100644
          bool nullDescriptorSupported = false;
  
          VulkanDevice(VulkanInterface *renderInterface, const std::string &preferredDeviceName);
-@@ -436,6 +459,7 @@ namespace plume {
+@@ -436,6 +460,7 @@ namespace plume {
          std::unique_ptr<RenderCommandSemaphore> createCommandSemaphore() override;
          std::unique_ptr<RenderFramebuffer> createFramebuffer(const RenderFramebufferDesc &desc) override;
          std::unique_ptr<RenderQueryPool> createQueryPool(uint32_t queryCount) override;
@@ -1137,7 +1174,7 @@ index 1d36b12..e39bd43 100644
          void setBottomLevelASBuildInfo(RenderBottomLevelASBuildInfo &buildInfo, const RenderBottomLevelASMesh *meshes, uint32_t meshCount, bool preferFastBuild, bool preferFastTrace) override;
          void setTopLevelASBuildInfo(RenderTopLevelASBuildInfo &buildInfo, const RenderTopLevelASInstance *instances, uint32_t instanceCount, bool preferFastBuild, bool preferFastTrace) override;
          void setShaderBindingTableInfo(RenderShaderBindingTableInfo &tableInfo, const RenderShaderBindingGroups &groups, const RenderPipeline *pipeline, RenderDescriptorSet **descriptorSets, uint32_t descriptorSetCount) override;
-@@ -466,4 +490,9 @@ namespace plume {
+@@ -466,4 +491,9 @@ namespace plume {
          const std::vector<std::string> &getDeviceNames() const override;
          bool isValid() const;
      };
