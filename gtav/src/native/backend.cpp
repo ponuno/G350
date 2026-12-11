@@ -2650,7 +2650,10 @@ struct Backend::Impl {
       if (total - freed_bytes <= budget * 4 / 5) break;
       auto it = textures.find(key);
       CachedTexture& t = it->second;
-      if (t.descriptor >= kFirstTextureDescriptor) pending_free_descriptors.push_back(t.descriptor);
+      if (t.descriptor >= kFirstTextureDescriptor) {
+        NullDescriptor(t.descriptor);
+        pending_free_descriptors.push_back(t.descriptor);
+      }
       if (t.texture) freed_bytes += t.bytes;
       if (t.view) dead_views.push_back(std::move(t.view));
       if (t.texture) dead_textures.push_back(std::move(t.texture));
@@ -2679,6 +2682,7 @@ struct Backend::Impl {
       auto it = textures.find(key);
       CachedTexture& t = it->second;
       if (t.descriptor >= kFirstTextureDescriptor) {
+        NullDescriptor(t.descriptor);
         pending_free_descriptors.push_back(t.descriptor);
         freed++;
       }
@@ -2712,7 +2716,8 @@ struct Backend::Impl {
         // Cooldown, not free: the frame's earlier flush segments may still be executing (or the
         // fence wait failed on a lost device) — a slot reused this frame would overwrite what a
         // live job reads (descriptor mutation race, GPU bus fault). Drain at the next frame's
-        // Execute, after its fence passed.
+        // Execute.
+        NullDescriptor(t.descriptor);
         cooldown_descriptors.push_back(t.descriptor);
         freed2++;
       }
@@ -3159,6 +3164,13 @@ struct Backend::Impl {
     return blit_vs && blit_ps && (rectlist_gs || !rect_gs);
   }
 
+  // A descriptor slot freed by eviction must not keep the dead texture's view: the Mali blob's
+  // vkCmdDraw reads the bound set's slots and dereferencing a destroyed view segfaults it.
+  void NullDescriptor(uint32_t d) {
+    if (d < kFirstTextureDescriptor) return;
+    texture_set->setTexture(d, null_textures[0].get(), RenderTextureLayout::SHADER_READ, null_views[0].get());
+  }
+
   uint32_t Sampler(const RenderSamplerDesc& desc) {
     if (std::getenv("GTAV_NULL_TEXTURES") != nullptr && !sampler_objects.empty()) return 0;
     uint64_t h = Hash(&desc, sizeof(desc));
@@ -3337,8 +3349,14 @@ struct Backend::Impl {
       RetireFramebuffers();
       for (auto*& c : bound_color) c = nullptr;
       bound_depth = nullptr;
-      if (t.descriptor) pending_free_descriptors.push_back(t.descriptor);
-      if (t.stencil_descriptor) pending_free_descriptors.push_back(t.stencil_descriptor);
+      if (t.descriptor) {
+        NullDescriptor(t.descriptor);
+        pending_free_descriptors.push_back(t.descriptor);
+      }
+      if (t.stencil_descriptor) {
+        NullDescriptor(t.stencil_descriptor);
+        pending_free_descriptors.push_back(t.stencil_descriptor);
+      }
       dead_views.push_back(std::move(t.view));
       dead_views.push_back(std::move(t.stencil_view));
       if (t.alias_fb) dead_framebuffers.push_back(std::move(t.alias_fb));
@@ -6118,7 +6136,10 @@ struct Backend::Impl {
     if (!u.texture || u.width != w || u.height != h || u.format != r.format) {
       if (u.texture) dead_textures.push_back(std::move(u.texture));
       if (u.view) dead_views.push_back(std::move(u.view));
-      if (u.descriptor) pending_free_descriptors.push_back(u.descriptor);
+      if (u.descriptor) {
+        NullDescriptor(u.descriptor);
+        pending_free_descriptors.push_back(u.descriptor);
+      }
       u.texture = device->createTexture(RenderTextureDesc::Texture2D(w, h, 1, r.format));
       u.view = u.texture->createTextureView(RenderTextureViewDesc::Texture2D(r.format));
       u.descriptor = AllocDescriptor();
