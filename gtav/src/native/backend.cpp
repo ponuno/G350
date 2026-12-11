@@ -28,6 +28,9 @@
 
 #include <algorithm>
 #include <map>
+#if defined(__GLIBC__)
+#include <malloc.h>  // malloc_trim: return the frame's freed arena pages to the kernel
+#endif
 #include <tuple>
 #include <chrono>
 #if defined(__APPLE__)
@@ -7619,6 +7622,11 @@ Backend::FrameStats Backend::LastStats() const {
 
 void Backend::FrameComplete(uint32_t slot) {
   auto& p = impl_->parked[slot];
+#if defined(__GLIBC__)
+  // glibc keeps freed arena pages for the process; the renderer allocates and frees per frame, so
+  // hand the empty pages back to the kernel periodically (measured ~10-20 MB on the 1 GB board).
+  if (impl_->frame % 120 == 0) malloc_trim(0);
+#endif
   if (auto& labels = impl_->pass_labels[slot]; !labels.empty()) {
     auto& s = *impl_;
     s.pass_pools[slot]->queryResults();
