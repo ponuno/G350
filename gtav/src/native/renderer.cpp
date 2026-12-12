@@ -650,12 +650,21 @@ class Renderer {
             window_,
 #endif
             kSwapchainFormat, kSwapchainBuffers));
+    if (!swapchain_) {
+      // Under memory pressure the WSI layer can fail to pick a surface format
+      // ("No compatible surface formats were found", VK_ERROR_INITIALIZATION_FAILED) and Plume
+      // returns a null swap chain. Dereferencing it crashed the render thread. Keep going: the
+      // offscreen capture path needs no swap chain, and a windowed run retries on the next resize.
+      REXLOG_ERROR("[native] init: swap chain creation failed (surface/formats unavailable)");
+    }
     menu::LoadSettings();
     vsync_ = REXCVAR_GET(gtav_native_vsync);
-    swapchain_->setVsyncEnabled(vsync_);
-    REXLOG_INFO("[native] init: swap chain created, resizing");
-    swapchain_->resize();
-    REXLOG_INFO("[native] init: swap chain {}x{}", swapchain_->getWidth(), swapchain_->getHeight());
+    if (swapchain_) {
+      swapchain_->setVsyncEnabled(vsync_);
+      REXLOG_INFO("[native] init: swap chain created, resizing");
+      swapchain_->resize();
+      REXLOG_INFO("[native] init: swap chain {}x{}", swapchain_->getWidth(), swapchain_->getHeight());
+    }
     for (uint32_t i = 0; i < Backend::kFramesInFlight; i++) {
       lists_[i] = queue_cmd_->createCommandList();
       present_lists_[i] = queue_cmd_->createCommandList();
@@ -756,6 +765,7 @@ class Renderer {
 
   void CreateFramebuffers() {
     framebuffers_.clear();
+    if (!swapchain_) return;  // creation failed (surface/formats unavailable): nothing to attach
     if (swapchain_->isEmpty()) return;  // no images (surface lost or zero size)
     for (uint32_t i = 0; i < swapchain_->getTextureCount(); i++) {
       const plume::RenderTexture* color = swapchain_->getTexture(i);
@@ -1205,7 +1215,7 @@ class Renderer {
       }
       CreateFramebuffers();
     }
-    if (swapchain_->isEmpty() && !offscreen_capture) {
+    if (swapchain_ && swapchain_->isEmpty() && !offscreen_capture) {
       // G350: swapchain creation at Init can lose the Wayland configure race (surface never
       // mapped, vkCreateSwapchainKHR -3 forever). needsResize() stays false after a failed
       // resize (size already recorded), so retry resize+raise here once a second.

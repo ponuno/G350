@@ -2745,6 +2745,10 @@ struct Backend::Impl {
   // has touched for a while; Target() recreates them on demand (their contents are scene data the
   // guest streams again, and the frame's own writes happened long ago).
   void EvictTargets() {
+    // GTAV_NATIVE_NO_EVICT: diagnostic switch that turns every cache eviction off. Evicting a
+    // texture while a frame in flight still references it is the current JOB_READ_FAULT suspect;
+    // with draws skipped the footprint is small enough to run without eviction.
+    if (std::getenv("GTAV_NATIVE_NO_EVICT") != nullptr) return;
     const uint64_t budget = uint64_t(std::max(8, REXCVAR_GET(gtav_native_target_budget_mb))) << 20;
     uint64_t total = 0;
     for (const auto& [key, t] : targets)
@@ -2805,6 +2809,7 @@ struct Backend::Impl {
   }
 
   void EvictTextures() {
+    if (std::getenv("GTAV_NATIVE_NO_EVICT") != nullptr) return;  // see EvictTargets
     EvictTexturesOverBudget();
     auto available = [&] { return kTextureDescriptors - next_descriptor + uint32_t(free_descriptors.size()); };
     if (available() >= kTextureDescriptors / 4) return;
@@ -5032,12 +5037,26 @@ struct Backend::Impl {
       }
       return r;
     }();
+    static bool skipped_draws_once = false;  // see the reset below the skip window
     if (skip_frames.second && f.index >= skip_frames.first && f.index <= skip_frames.second) {
+      skipped_draws_once = true;
       static uint32_t skip_window_logged = 0;
       if (skip_window_logged++ == 0)
         REXLOG_INFO("[native] skip window: dropping native draws for guest frames {}..{}",
                     (unsigned long long)skip_frames.first, (unsigned long long)skip_frames.second);
       return;
+    }
+    if (skipped_draws_once) {
+      // The first draw after a long skipped window starts from state frozen hundreds of frames ago:
+      // cached framebuffers, bound targets and pipeline/descriptor bindings may refer to textures
+      // recreated in between. Dropping them here avoids binding a stale attachment on the resume
+      // frame (the blob reports JOB_READ_FAULT for it).
+      skipped_draws_once = false;
+      RetireFramebuffers();
+      for (auto*& c : bound_color) c = nullptr;
+      bound_depth = nullptr;
+      InvalidateDrawState();
+      REXLOG_INFO("[native] draw state reset after the skip window (frame {})", f.index);
     }
     // Bisecting JOB_READ_FAULT by render target: GTAV_ONLY_TARGET=<hex> keeps one target base,
     // GTAV_SKIP_TARGET=<hex> drops it (both compare the guest colour-0 base).
@@ -5204,7 +5223,11 @@ struct Backend::Impl {
       vp.minDepth = float(vp.minDepth * fs);
       vp.maxDepth = float(vp.maxDepth * fs);
     }
-    uint32_t height = uint32_t(std::max(vp.y + std::fabs(vp.height), vp.y)) + 1;
+    // Row count of the render area. The extent is ceil(y + h) (the old +1 made a 720-row viewport a
+    // 721-row target, so the resolve path's 720-row target and the draw path's 721-row one kept
+    // recreating each other at the transition, with a fresh texture/descriptor/framebuffer each
+    // time). Both paths must produce the same number.
+    uint32_t height = uint32_t(std::ceil(std::max(vp.y + std::fabs(vp.height), vp.y)));
     uint32_t dc = regs::Read(r, regs::RB_DEPTHCONTROL);
     RenderTarget* color[4] = {};
     RenderTarget* depth = nullptr;
@@ -6242,7 +6265,7 @@ struct Backend::Impl {
     RenderTarget* targets[4] = {};
     RenderTarget* depth = nullptr;
     RenderViewport vp = Viewport(r, regs::Surface(r).pitch, 720);
-    uint32_t height = uint32_t(vp.y + std::fabs(vp.height)) + 1;
+    uint32_t height = uint32_t(std::ceil(std::max(vp.y + std::fabs(vp.height), vp.y)));  // see DrawImpl
     uint32_t count = ActiveTargets(r, std::min(height, kMaxTargetRows), targets, &depth, z || stencil);
     if (!color) count = 0;
     if (count == 0 && !depth) return;
