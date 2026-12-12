@@ -31,6 +31,12 @@ class Backend {
   Backend();
   ~Backend();
   bool Init(plume::RenderDevice* device);
+  // Drops every GPU object (device recreation). Init() re-creates them for the new device.
+  void Shutdown();
+  // Colour target the last draw wrote (most recent `written` serial) and its descriptor index,
+  // transitioned to SHADER_READ for a blit: the screenshot path uses it when the frame has no front
+  // buffer because resolves are disabled.
+  plume::RenderTexture* LastColorTarget(plume::RenderCommandList* list, uint32_t* descriptor);
   // Optional: end+submit+wait+begin the list being recorded (G350/Mali flush between segments).
   void SetFlushCallback(std::function<void(plume::RenderCommandList*)> cb);
   // <name> (e.g. "ps_<HASH>.spv") was in the SPIR-V folder read at start-up (no disk access).

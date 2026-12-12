@@ -1840,6 +1840,7 @@ struct Backend::Impl {
   std::vector<uint32_t> cooldown_descriptors;
   UploadRing upload;
   uint64_t frame = 0;
+  uint32_t draws_this_frame = 0;  // GTAV_NATIVE_MAX_DRAWS_PER_FRAME
 
   std::unordered_map<uint64_t, std::unique_ptr<RenderShader>> shaders;  // hash ^ stage bit
   uint64_t shader_generation = 0;  // CompileGeneration() when the misses in `shaders` were cached
@@ -5041,6 +5042,15 @@ struct Backend::Impl {
       return r;
     }();
     static bool skipped_draws_once = false;  // see the reset below the skip window
+    // GTAV_NATIVE_MAX_DRAWS_PER_FRAME=N: issue at most N native draws per frame. The frame then
+    // completes before the draw that faults the blob, so a screenshot can still be taken and the
+    // guest keeps running (diagnostic for capturing evidence on this board).
+    static const uint32_t max_draws_per_frame = [] {
+      const char* e = std::getenv("GTAV_NATIVE_MAX_DRAWS_PER_FRAME");
+      return e ? uint32_t(std::strtoul(e, nullptr, 10)) : 0u;
+    }();
+    if (max_draws_per_frame && draws_this_frame >= max_draws_per_frame) return;
+    draws_this_frame++;
     if (skip_frames.second && f.index >= skip_frames.first && f.index <= skip_frames.second) {
       skipped_draws_once = true;
       static uint32_t skip_window_logged = 0;
@@ -7481,8 +7491,28 @@ bool Backend::Init(RenderDevice* device) {
   }();
   (void)stack_configured;
 #endif
+  if (!impl_) impl_ = std::make_unique<Impl>();  // after Shutdown()
   return impl_->Init(device);
 }
+
+// Drops every GPU object the backend owns (device recreation after a lost job). The Impl destructor
+// runs the driver's destroy calls; a lost device still accepts those (only submits and fence waits
+// crash the blob), and Init() re-creates everything for the new device.
+void Backend::Shutdown() { impl_.reset(); }
+
+plume::RenderTexture* Backend::LastColorTarget(plume::RenderCommandList* list, uint32_t* descriptor) {
+  if (!impl_) return nullptr;
+  RenderTarget* best = nullptr;
+  for (auto& [key, t] : impl_->targets) {
+    if (!t.texture || !t.descriptor || t.depth) continue;
+    if (!best || t.written > best->written) best = &t;
+  }
+  if (!best) return nullptr;
+  impl_->Transition(list, best->texture.get(), RenderTextureLayout::SHADER_READ);
+  *descriptor = best->descriptor;
+  return best->texture.get();
+}
+
 void Backend::SetFlushCallback(std::function<void(plume::RenderCommandList*)> cb) {
   impl_->flush_list = std::move(cb);
 }
@@ -7492,6 +7522,7 @@ const std::string& Backend::LastDrawInfo() { return g_last_draw_info; }
 RenderTexture* Backend::Execute(const FramePacket& f, RenderCommandList* list, uint32_t* front_descriptor) {
   auto& s = *impl_;
   s.frame++;
+  s.draws_this_frame = 0;
   s.PreHash();
   if (int threads = REXCVAR_GET(gtav_native_convert_threads); threads > 0 && !s.converter_pool)
     s.converter_pool = std::make_unique<StreamConverter>(std::min(threads, 6));

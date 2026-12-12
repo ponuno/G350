@@ -618,7 +618,15 @@ class Renderer {
         preferred = name;
     }
     LoadPipelineCache();
-    device_ = interface_->createDevice(preferred);
+    preferred_device_ = std::move(preferred);
+    return CreateDeviceObjects();
+  }
+
+  // Every GPU object: the device, queues, swap chain, per-frame lists/fences and the backend. Both
+  // Init() and RecreateDevice() (a lost Mali job) go through here, so a re-created device gets the
+  // same setup as the first one.
+  bool CreateDeviceObjects() {
+    device_ = interface_->createDevice(preferred_device_);
     if (!device_) {
       REXLOG_ERROR("[native] Plume device creation failed");
       return false;
@@ -707,6 +715,57 @@ class Renderer {
     }
     REXLOG_INFO("[native] init: done");
     if (!backend_ok_) REXLOG_ERROR("[native] backend init failed; showing clear color only");
+    return true;
+  }
+
+  // VK_ERROR_DEVICE_LOST (a Mali job fault) cannot be recovered in place: the blob segfaults inside
+  // vkQueueSubmit on the next submission and can hang the board. Drop every object of the lost
+  // device and build a fresh one, so the guest keeps running and rendering resumes next frame.
+  bool RecreateDevice(const char* why) {
+    if (recreating_) return false;
+    recreating_ = true;
+    REXLOG_WARN("[native] device lost ({}): re-creating the Vulkan device", why);
+    // With the loss latched, plume returns immediately from submits and waits, so both workers
+    // idle quickly. If one is still stuck inside the driver, stop here: destroying objects under a
+    // thread that may wake up in them would crash, and leaving the process alive would livelock.
+    if (!submitter_.DrainTimeout(3000) || !presenter_.DrainTimeout(3000)) {
+      REXLOG_ERROR("[native] a submit worker is stuck in the lost driver; stopping");
+      _exit(93);
+    }
+    for (uint32_t i = 0; i < Backend::kFramesInFlight; i++) in_flight_[i] = false;
+    backend_ok_ = false;
+    backend_.Shutdown();  // textures, buffers, pipelines, descriptors of the old device
+    list_ = nullptr;
+    swap_target_ = nullptr;
+    swap_image_ = 0;
+    for (uint32_t i = 0; i < Backend::kFramesInFlight; i++) {
+      lists_[i].reset();
+      present_lists_[i].reset();
+      fences_[i].reset();
+      acquires_[i].reset();
+      gpu_times_[i].reset();
+      gpu_timed_[i] = false;
+    }
+    deferred_.reset();
+    flick_tex_.reset();
+    flick_fb_.reset();
+    for (auto& rb : flick_rb_) rb.reset();
+    readback_.reset();
+    shot_tex_.reset();
+    shot_fb_.reset();
+    release_.clear();
+    framebuffers_.clear();
+    swapchain_.reset();
+    present_queue_.reset();
+    queue_cmd_.reset();
+    device_.reset();
+    const bool ok = CreateDeviceObjects();
+    recreating_ = false;
+    if (!ok) {
+      REXLOG_ERROR("[native] device re-creation failed; stopping instead of submitting into a dead driver");
+      _exit(92);
+    }
+    REXLOG_WARN("[native] device re-created, continuing with guest frame {}", render_frame_.load());
     return true;
   }
 
@@ -829,7 +888,15 @@ class Renderer {
   // Waits for the slot's previous frame and recycles what it left behind.
   void Retire(uint32_t slot) {
     if (!in_flight_[slot]) return;
-    queue_cmd_->waitForCommandFence(fences_[slot].get());
+    // Bounded: a job that faulted never signals its fence, and waiting forever turned the renderer
+    // into a zombie (the guest ran ahead until the board hung). On a timeout the frame is abandoned
+    // and the device is re-created before the next submission.
+    if (!queue_cmd_->waitForCommandFenceTimeout(fences_[slot].get(), 3000000000ull)) {
+      in_flight_[slot] = false;
+      REXLOG_ERROR("[native] frame fence did not signal; last draw: {}", Backend::LastDrawInfo());
+      device_lost_requested_.store(true, std::memory_order_release);
+      return;
+    }
     in_flight_[slot] = false;
     if (gpu_times_[slot] && gpu_timed_[slot]) {
       // GPU time of the slot's frame (first to last command of its main list) and the GPU idle
@@ -1022,6 +1089,11 @@ class Renderer {
       std::unique_lock lock(mutex_);
       cv_.wait(lock, [this] { return jobs_.empty() && !busy_; });
     }
+    // Bounded: a worker stuck inside a lost driver call must not block device re-creation forever.
+    bool DrainTimeout(uint32_t ms) {
+      std::unique_lock lock(mutex_);
+      return cv_.wait_for(lock, std::chrono::milliseconds(ms), [this] { return jobs_.empty() && !busy_; });
+    }
 
     std::atomic<uint64_t> busy_us{0};  // time spent in jobs (MoltenVK encode + present), for the stats line
 
@@ -1074,6 +1146,11 @@ class Renderer {
     void Drain() {
       std::unique_lock lock(mutex_);
       cv_.wait(lock, [this] { return jobs_.empty() && !busy_; });
+    }
+    // Bounded: a worker stuck inside a lost driver call must not block device re-creation forever.
+    bool DrainTimeout(uint32_t ms) {
+      std::unique_lock lock(mutex_);
+      return cv_.wait_for(lock, std::chrono::milliseconds(ms), [this] { return jobs_.empty() && !busy_; });
     }
 
    private:
@@ -1162,6 +1239,13 @@ class Renderer {
   // Returns false if the frame was not recorded (minimized/background).
   bool Present(const FramePacket& frame) {
     flush_broken_.store(false, std::memory_order_release);
+    // A fence timed out or the driver latched VK_ERROR_DEVICE_LOST: replace the device before this
+    // frame touches it (the blob segfaults inside vkQueueSubmit once the GPU is gone).
+    if (device_lost_requested_.load(std::memory_order_acquire) ||
+        (queue_cmd_ && queue_cmd_->isDeviceLost())) {
+      device_lost_requested_.store(false, std::memory_order_release);
+      RecreateDevice("lost job");
+    }
     // GTAV_NATIVE_OFFSCREEN_CAPTURE=1: the front-buffer resolves and their CPU writeback need no
     // swap chain. Record and submit the frame as usual but never acquire/present. This is the
     // capture path on the G350, where the blob WSI intermittently refuses vkCreateSwapchainKHR
@@ -1362,6 +1446,10 @@ class Renderer {
     {
       const plume::RenderCommandList* main = list_;
       submitter_.Push([this, main] {
+        if (queue_cmd_->isDeviceLost()) {  // never submit into a dead driver (blob segfaults)
+          device_lost_requested_.store(true, std::memory_order_release);
+          return;
+        }
         const plume::RenderCommandList* lists = main;
         queue_cmd_->executeCommandLists(&lists, 1, nullptr, 0, nullptr, 0, nullptr);
       });
@@ -1384,15 +1472,59 @@ class Renderer {
     if (!acquired) surface_lost_ = true;  // (VK_ERROR_SURFACE_LOST_KHR): SurfaceReady rebuilds it
 #endif
     if (!acquired) {
+      // Offscreen capture (GTAV_NATIVE_OFFSCREEN_CAPTURE): no swap chain image, but the frame can
+      // still be finished so a screenshot is possible. Without resolves there is no front buffer,
+      // so the blit samples the last colour target the frame rendered into.
+      bool offscreen_shot = WantShot(frame.index);
+      uint32_t shot_desc = front_descriptor;
+      if (offscreen_shot && !front) backend_.LastColorTarget(list_, &shot_desc);
+      if (offscreen_shot && shot_desc) {
+        if (!shot_tex_) {
+          shot_tex_ = device_->createTexture(
+              plume::RenderTextureDesc::ColorTarget(kShotW, kShotH, plume::RenderFormat::R8G8B8A8_UNORM));
+          const plume::RenderTexture* color = shot_tex_.get();
+          plume::RenderFramebufferDesc fb;
+          fb.colorAttachments = &color;
+          fb.colorAttachmentsCount = 1;
+          shot_fb_ = device_->createFramebuffer(fb);
+          readback_ = device_->createBuffer(plume::RenderBufferDesc::ReadbackBuffer(uint64_t(kShotW) * kShotH * 4));
+        }
+        list_->barriers(plume::RenderBarrierStage::GRAPHICS,
+                        plume::RenderTextureBarrier(shot_tex_.get(), plume::RenderTextureLayout::COLOR_WRITE));
+        list_->setFramebuffer(shot_fb_.get());
+        list_->setViewports(plume::RenderViewport(0, 0, float(kShotW), float(kShotH)));
+        list_->setScissors(plume::RenderRect(0, 0, int32_t(kShotW), int32_t(kShotH)));
+        backend_.Blit(list_, shot_desc, plume::RenderFormat::R8G8B8A8_UNORM);
+        list_->barriers(plume::RenderBarrierStage::COPY,
+                        plume::RenderTextureBarrier(shot_tex_.get(), plume::RenderTextureLayout::COPY_SOURCE));
+        list_->copyTextureRegion(
+            plume::RenderTextureCopyLocation::PlacedFootprint(readback_.get(), plume::RenderFormat::R8G8B8A8_UNORM,
+                                                              kShotW, kShotH, 1, kShotW),
+            plume::RenderTextureCopyLocation::Subresource(shot_tex_.get()));
+      }
       list_->end();
       if (backend_ok_) backend_.EndFrame(slot);
       const plume::RenderCommandList* lists = list_;
       plume::RenderCommandFence* fence = fences_[slot].get();
       submitter_.Push([this, lists, fence] {
+        if (queue_cmd_->isDeviceLost()) {
+          device_lost_requested_.store(true, std::memory_order_release);
+          return;
+        }
         const plume::RenderCommandList* l = lists;
         queue_cmd_->executeCommandLists(&l, 1, nullptr, 0, nullptr, 0, fence);
       });
       in_flight_[slot] = true;
+      if (offscreen_shot && shot_desc) {
+        // Synchronous: screenshots are rare (every GTAV_SHOT_SECS) and need the fence before the
+        // readback buffer can be mapped.
+        if (queue_cmd_->waitForCommandFenceTimeout(fences_[slot].get(), 5000000000ull)) {
+          WriteShot(frame.index, ab_slot_phase_[slot]);
+          in_flight_[slot] = false;  // the fence was consumed by the wait above
+        } else {
+          device_lost_requested_.store(true, std::memory_order_release);
+        }
+      }
       slot_ = (slot + 1) % Backend::kFramesInFlight;
       return true;
     }
@@ -1873,6 +2005,9 @@ class Renderer {
   std::vector<std::unique_ptr<plume::RenderFramebuffer>> framebuffers_;
 
   Backend backend_;
+  std::string preferred_device_;   // device name match used by createDevice (also on re-creation)
+  bool recreating_ = false;        // a lost device is being replaced
+  std::atomic<bool> device_lost_requested_{false};  // a submit worker saw the loss latch
   static constexpr uint32_t kShotW = 1280, kShotH = 720;
   // Flicker catcher (--gtav_native_flicker_catch).
   std::unique_ptr<plume::RenderTexture> flick_tex_;
