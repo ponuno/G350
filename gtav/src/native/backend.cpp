@@ -2106,7 +2106,13 @@ struct Backend::Impl {
   // Frame dump state.
   static constexpr uint32_t kDumpW = 640, kDumpH = 360;
   // Readback slots of a frame dump: resolves and textures, plus the per-draw snapshots asked for.
-  static uint32_t DumpSlots() { return 170 + uint32_t(std::max(150, REXCVAR_GET(gtav_native_dump_rt_count))); }
+  static uint32_t DumpSlots() {
+    // GTAV_NATIVE_DUMP_ANY only needs a handful of per-draw snapshots; the full 320-slot readback
+    // is 640x360x4x320 = 294 MB and never allocated on the 1 GB board.
+    static const bool any = std::getenv("GTAV_NATIVE_DUMP_ANY") != nullptr;
+    if (any) return 8;
+    return 170 + uint32_t(std::max(150, REXCVAR_GET(gtav_native_dump_rt_count)));
+  }
   std::unique_ptr<RenderTexture> dump_tex;
   std::unique_ptr<RenderFramebuffer> dump_fb;
   std::unique_ptr<RenderBuffer> dump_readback;
@@ -2230,9 +2236,23 @@ struct Backend::Impl {
   }
 
   // Snapshot of a bound render target (flags 0xF00000 + index), for checking a pass before resolves.
+  // A render target gets a sampled descriptor only when something reads it back. Frame dumps and
+  // screenshots blit the target, so allocate one on demand.
+  bool EnsureTargetDescriptor(RenderTarget& t) {
+    if (!t.texture) return false;
+    if (t.descriptor >= kFirstTextureDescriptor) return true;
+    if (!t.view) t.view = t.texture->createTextureView(RenderTextureViewDesc::Texture2D(t.format));
+    if (!t.view) return false;
+    const uint32_t d = AllocDescriptor();
+    if (d < kFirstTextureDescriptor) return false;
+    t.descriptor = d;
+    texture_set->setTexture(d, t.texture.get(), RenderTextureLayout::SHADER_READ, t.view.get());
+    return true;
+  }
+
   void DumpTarget(RenderCommandList* list, RenderTarget* t, uint32_t index) {
     InvalidateDrawState();
-    if (!t || !t->descriptor) return;
+    if (!t || !EnsureTargetDescriptor(*t)) return;
     uint32_t words[6] = {};
     Transition(list, t->texture.get(), RenderTextureLayout::SHADER_READ);
     // GTAV_NATIVE_DUMP_ALPHA=1: per-draw snapshots (indices 0x100+) show the alpha channel.
@@ -2253,6 +2273,14 @@ struct Backend::Impl {
       dump_fb = device->createFramebuffer(fb);
       dump_readback = device->createBuffer(
           RenderBufferDesc::ReadbackBuffer(uint64_t(kDumpW) * kDumpH * 4 * DumpSlots()));
+      if (!dump_tex || !dump_fb || !dump_readback) {
+        REXLOG_WARN("[native] frame dump: readback allocation failed ({} slots); no target PPMs",
+                    DumpSlots());
+        dump_tex.reset();
+        dump_fb.reset();
+        dump_readback.reset();
+        return;
+      }
     }
     DumpInfo info{address, format, width, height, flags, {}};
     std::memcpy(info.words, words, sizeof(info.words));
@@ -6233,8 +6261,13 @@ struct Backend::Impl {
     // every draw into it, to find the draw that introduces an artifact (dump index in commands.txt).
     // The watched surface may be any of the draw's targets (G-buffer RT2 at 600, for instance).
     int dump_slot = -1;
-    for (uint32_t i = 0; dumping && i < count && dump_slot < 0; i++)
-      if (regs::Color(r, int(i)).base == uint32_t(REXCVAR_GET(gtav_native_dump_rt))) dump_slot = int(i);
+    // GTAV_NATIVE_DUMP_ANY=1: snapshot the first colour target of every draw. A frame recorded with
+    // a per-frame draw cap touches none of the fixed EDRAM bases the default watches.
+    static const bool dump_any = std::getenv("GTAV_NATIVE_DUMP_ANY") != nullptr;
+    const int32_t dump_base = REXCVAR_GET(gtav_native_dump_rt);
+    if (dumping && count && dump_any) dump_slot = 0;
+    for (uint32_t i = 0; dumping && !dump_any && i < count && dump_slot < 0; i++)
+      if (regs::Color(r, int(i)).base == uint32_t(dump_base)) dump_slot = int(i);
     if (dumping && dump_slot >= 0 && per_draw_budget > 0 &&
         ++rt_draws_seen > uint32_t(std::max(0, REXCVAR_GET(gtav_native_dump_rt_skip)))) {
       per_draw_budget--;
@@ -7509,10 +7542,10 @@ plume::RenderTexture* Backend::LastColorTarget(plume::RenderCommandList* list, u
   if (!impl_) return nullptr;
   RenderTarget* best = nullptr;
   for (auto& [key, t] : impl_->targets) {
-    if (!t.texture || !t.descriptor || t.depth) continue;
+    if (!t.texture || t.depth) continue;
     if (!best || t.written > best->written) best = &t;
   }
-  if (!best) return nullptr;
+  if (!best || !impl_->EnsureTargetDescriptor(*best)) return nullptr;
   impl_->Transition(list, best->texture.get(), RenderTextureLayout::SHADER_READ);
   *descriptor = best->descriptor;
   return best->texture.get();
