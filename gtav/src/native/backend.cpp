@@ -2110,7 +2110,7 @@ struct Backend::Impl {
     // GTAV_NATIVE_DUMP_ANY only needs a handful of per-draw snapshots; the full 320-slot readback
     // is 640x360x4x320 = 294 MB and never allocated on the 1 GB board.
     static const bool any = std::getenv("GTAV_NATIVE_DUMP_ANY") != nullptr;
-    if (any) return 24;  // 640x360x4x24 = 22 MB: enough for the draw snapshots plus texture dumps
+    if (any) return 48;  // 640x360x4x48 = 44 MB: every colour target of the capped frame's draws
     return 170 + uint32_t(std::max(150, REXCVAR_GET(gtav_native_dump_rt_count)));
   }
   std::unique_ptr<RenderTexture> dump_tex;
@@ -6289,36 +6289,42 @@ struct Backend::Impl {
     // every draw into it, to find the draw that introduces an artifact (dump index in commands.txt).
     // The watched surface may be any of the draw's targets (G-buffer RT2 at 600, for instance).
     int dump_slot = -1;
-    // GTAV_NATIVE_DUMP_ANY=1: snapshot the first colour target of every draw. A frame recorded with
-    // a per-frame draw cap touches none of the fixed EDRAM bases the default watches.
+    // GTAV_NATIVE_DUMP_ANY=1: snapshot *every* active colour target of every draw. A frame recorded
+    // with a per-frame draw cap never reaches the fixed EDRAM bases the default watches, and a single
+    // draw can bind several targets (rt0 rt1 ...), so matching by base kept selecting the shadow slot.
     static const bool dump_any = std::getenv("GTAV_NATIVE_DUMP_ANY") != nullptr;
+    static const uint32_t dump_any_skip = [] {
+      const char* e = std::getenv("GTAV_NATIVE_DUMP_ANY_SKIP");
+      return e ? uint32_t(std::strtoul(e, nullptr, 10)) : 0u;
+    }();
     const int32_t dump_base = REXCVAR_GET(gtav_native_dump_rt);
-    if (dumping && dump_any) {
-      // Skip the shadow passes (R16G16_SNORM): with a per-frame draw cap they fill every snapshot
-      // slot and the colour target the frame actually renders is never reached. GTAV_NATIVE_DUMP_ANY_SKIP
-      // skips the first N draws of the frame as well (the colour pass starts after the shadow ones).
-      static const uint32_t dump_any_skip = [] {
-        const char* e = std::getenv("GTAV_NATIVE_DUMP_ANY_SKIP");
-        return e ? uint32_t(std::strtoul(e, nullptr, 10)) : 0u;
-      }();
-      for (uint32_t i = 0; i < count; i++)
-        if (color[i] && color[i]->format != RenderFormat::R16G16_SNORM && stat_draws > dump_any_skip) {
-          dump_slot = int(i);
-          break;
-        }
-    }
-    for (uint32_t i = 0; dumping && !dump_any && i < count && dump_slot < 0; i++)
-      if (regs::Color(r, int(i)).base == uint32_t(dump_base)) dump_slot = int(i);
-    if (dumping && dump_slot >= 0 && per_draw_budget > 0 &&
-        ++rt_draws_seen > uint32_t(std::max(0, REXCVAR_GET(gtav_native_dump_rt_skip)))) {
-      per_draw_budget--;
-      dump_log += fmt::format("  -> snapshot {} after this draw (target {})\n", dump_infos.size(), dump_slot);
-      static uint32_t dump_tgt_logged = 0;
-      if (dump_tgt_logged++ < 12)
-        REXLOG_INFO("[native] frame dump: snapshot {} of draw {} (slot {} {}x{} fmt {} base {:X} msaa {})",
-                    dump_infos.size(), stat_draws, dump_slot, color[dump_slot]->width, color[dump_slot]->height,
-                    uint32_t(color[dump_slot]->format), regs::Color(r, dump_slot).base, color[dump_slot]->msaa);
-      DumpTarget(list, color[dump_slot], 0x100 + per_draw_budget);
+    const bool dump_draw =
+        dumping && per_draw_budget > 0 && stat_draws > dump_any_skip &&
+        ++rt_draws_seen > uint32_t(std::max(0, REXCVAR_GET(gtav_native_dump_rt_skip)));
+    static uint32_t dump_tgt_logged = 0;
+    if (dump_draw && dump_any) {
+      for (uint32_t i = 0; i < count && per_draw_budget > 0; i++) {
+        if (!color[i]) continue;
+        per_draw_budget--;
+        dump_log += fmt::format("  -> snapshot {} after this draw (target {})\n", dump_infos.size(), i);
+        if (dump_tgt_logged++ < 16)
+          REXLOG_INFO("[native] frame dump: snapshot {} of draw {} (slot {} {}x{} fmt {} base {:X} msaa {})",
+                      dump_infos.size(), stat_draws, i, color[i]->width, color[i]->height,
+                      uint32_t(color[i]->format), regs::Color(r, int(i)).base, color[i]->msaa);
+        DumpTarget(list, color[i], 0x100 + per_draw_budget);
+      }
+    } else if (dump_draw) {
+      for (uint32_t i = 0; i < count && dump_slot < 0; i++)
+        if (regs::Color(r, int(i)).base == uint32_t(dump_base)) dump_slot = int(i);
+      if (dump_slot >= 0) {
+        per_draw_budget--;
+        dump_log += fmt::format("  -> snapshot {} after this draw (target {})\n", dump_infos.size(), dump_slot);
+        if (dump_tgt_logged++ < 16)
+          REXLOG_INFO("[native] frame dump: snapshot {} of draw {} (slot {} {}x{} fmt {} base {:X} msaa {})",
+                      dump_infos.size(), stat_draws, dump_slot, color[dump_slot]->width, color[dump_slot]->height,
+                      uint32_t(color[dump_slot]->format), regs::Color(r, dump_slot).base, color[dump_slot]->msaa);
+        DumpTarget(list, color[dump_slot], 0x100 + per_draw_budget);
+      }
     }
     // Dump frame: snapshot 16_16 (shadow) targets after their first draws.
     if (dumping && count && color[0]->format == RenderFormat::R16G16_SNORM && snapshot_budget > 0) {
