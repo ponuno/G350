@@ -6280,7 +6280,15 @@ struct Backend::Impl {
     // a per-frame draw cap touches none of the fixed EDRAM bases the default watches.
     static const bool dump_any = std::getenv("GTAV_NATIVE_DUMP_ANY") != nullptr;
     const int32_t dump_base = REXCVAR_GET(gtav_native_dump_rt);
-    if (dumping && count && dump_any) dump_slot = 0;
+    if (dumping && dump_any) {
+      // Skip the shadow passes (R16G16_SNORM): with a per-frame draw cap they fill every snapshot
+      // slot and the colour target the frame actually renders is never reached.
+      for (uint32_t i = 0; i < count; i++)
+        if (color[i] && color[i]->format != RenderFormat::R16G16_SNORM) {
+          dump_slot = int(i);
+          break;
+        }
+    }
     for (uint32_t i = 0; dumping && !dump_any && i < count && dump_slot < 0; i++)
       if (regs::Color(r, int(i)).base == uint32_t(dump_base)) dump_slot = int(i);
     if (dumping && dump_slot >= 0 && per_draw_budget > 0 &&
