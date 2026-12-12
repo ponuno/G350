@@ -1539,6 +1539,9 @@ class Renderer {
       bool offscreen_shot = WantShot(frame.index);
       uint32_t shot_desc = front_descriptor;
       if (offscreen_shot && !front) backend_.LastColorTarget(list_, &shot_desc);
+      if (offscreen_shot)
+        REXLOG_INFO("[native] offscreen shot frame {}: front {} desc {}", frame.index, front != nullptr,
+                    shot_desc);
       if (offscreen_shot && shot_desc) {
         if (!shot_tex_) {
           shot_tex_ = device_->createTexture(
@@ -1652,7 +1655,14 @@ class Renderer {
       FlickerCapture(slot, frame.index, front_descriptor, w, h);
     }
     if (key_replay_.exchange(false)) WriteReplay(frame.index);
-    if (front) {
+    plume::RenderTexture* shown = front;
+    uint32_t shown_desc = front_descriptor;
+    if (!shown && backend_ok_) {
+      // Resolves are off (they hang this driver), so there is no front buffer: show the last colour
+      // target the frame rendered into instead of a bare clear.
+      shown = backend_.LastColorTarget(list_, &shown_desc);
+    }
+    if (shown && shown_desc) {
 #if defined(__ANDROID__) || (defined(__APPLE__) && TARGET_OS_IPHONE)
       // Phone screens are wider than 16:9: keep the game's aspect ratio with black bars.
       {
@@ -1662,7 +1672,7 @@ class Renderer {
         list_->setViewports(plume::RenderViewport((fw - vw) * 0.5f, (fh - vh) * 0.5f, vw, vh));
       }
 #endif
-      backend_.Blit(list_, front_descriptor, kSwapchainFormat);
+      backend_.Blit(list_, shown_desc, kSwapchainFormat);
 #if defined(__ANDROID__) || (defined(__APPLE__) && TARGET_OS_IPHONE)
       list_->setViewports(plume::RenderViewport(0, 0, float(w), float(h)));
 #endif
@@ -1785,7 +1795,13 @@ class Renderer {
     if (!dir || !*dir) return false;
     const char* secs = std::getenv("GTAV_SHOT_SECS");
     uint64_t every = uint64_t(std::max(1, secs ? std::atoi(secs) : 10)) * 30;
-    return index % every == 0;
+    const bool want = index % every == 0;
+    static uint32_t logged = 0;
+    if (logged < 4) {
+      logged++;
+      REXLOG_INFO("[native] WantShot({}): every {} -> {}", index, every, want);
+    }
+    return want;
   }
 
   // ab_phase: the --gtav_native_ab side this frame was drawn with (-1: none), kept in the name so
@@ -1793,6 +1809,8 @@ class Renderer {
   void WriteShot(uint64_t index, int ab_phase = -1) {
     std::string path = ab_phase >= 0 ? fmt::format("{}/native_{:06}_ab{}.ppm", ShotDir(), index, ab_phase)
                                      : fmt::format("{}/native_{:06}.ppm", ShotDir(), index);
+    std::error_code ec;
+    std::filesystem::create_directories(ShotDir(), ec);  // periodic shots do not create it elsewhere
     const uint8_t* px = static_cast<const uint8_t*>(readback_->map());
     if (FILE* f = std::fopen(path.c_str(), "wb")) {
       std::fprintf(f, "P6\n%u %u\n255\n", shot_w_, shot_h_);
