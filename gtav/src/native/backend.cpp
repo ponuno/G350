@@ -3290,7 +3290,10 @@ struct Backend::Impl {
     dc.renderTargetFormat[0] = RenderFormat::R32_FLOAT;
     dc.renderTargetBlend[0] = RenderBlendDesc::Copy();
     depth_copy_pipeline = device->createGraphicsPipeline(dc);
-    {
+    // GTAV_NO_PIPELINE_WARMUP=1: the warmer compiles the recorded pipelines on 4 worker threads
+    // while the render thread submits. On the Mali blob a concurrent vkCreateGraphicsPipelines
+    // storm is a JOB_READ_FAULT suspect (the faults always start where new pipelines appear).
+    if (std::getenv("GTAV_NO_PIPELINE_WARMUP") == nullptr) {
       std::string dir = REXCVAR_GET(gtav_native_spirv_dir);
       pipeline_warmer.Start(device, layout.get(), rect_gs ? rectlist_gs.get() : nullptr,
                             ExeDir() / "shader_cache" / "pipelines.bin", dir.empty() ? DefaultSpirvDir() : dir);
@@ -5339,6 +5342,28 @@ struct Backend::Impl {
         continue;
       }
       descriptor = TextureDescriptor(list, words, &dim);
+      // Feedback-loop guard: a shader sampling the surface it renders into is undefined on desktop
+      // and reads tiler memory that is being written here — on this blob it shows up as
+      // JOB_READ_FAULT. GTAV_SKIP_FEEDBACK=1 drops such draws (diagnostic).
+      {
+        const uint32_t texbase = FetchBaseAddress(words) & 0x1FFFFFFF;
+        const bool feedback =
+            texbase && (texbase == d.depth_stencil || texbase == d.render_targets[0] ||
+                        texbase == d.render_targets[1] || texbase == d.render_targets[2] ||
+                        texbase == d.render_targets[3]);
+        if (feedback) {
+          static uint32_t fb_logged = 0;
+          if (fb_logged++ < 20)
+            REXLOG_WARN("[native] feedback: frame {} vs {:016X} ps {:016X} samples {:08X} while bound "
+                        "(rt0 {:08X} depth {:08X})",
+                        f.index, d.vs_hash, d.ps_hash, texbase, d.render_targets[0], d.depth_stencil);
+          static const bool skip_feedback = std::getenv("GTAV_SKIP_FEEDBACK") != nullptr;
+          if (skip_feedback) {
+            skip_draw("feedback loop");
+            return;
+          }
+        }
+      }
       {
         static const char* resdesc = std::getenv("GTAV_RESDBG");
         static uint32_t resdesc_n = 0;
