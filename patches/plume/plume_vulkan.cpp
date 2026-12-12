@@ -4022,6 +4022,13 @@ namespace plume {
         return res == VK_SUCCESS;
     }
 
+    void VulkanCommandQueue::resetCommandFence(RenderCommandFence *fence) {
+        assert(fence != nullptr);
+        if (device_lost_.load(std::memory_order_acquire)) return;
+        VulkanCommandFence *interfaceFence = static_cast<VulkanCommandFence *>(fence);
+        vkResetFences(device->vk, 1, &interfaceFence->vk);
+    }
+
     // VulkanPool
 
     VulkanPool::VulkanPool(VulkanDevice *device, const RenderPoolDesc &desc) {

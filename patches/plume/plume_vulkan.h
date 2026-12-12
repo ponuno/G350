@@ -405,6 +405,7 @@ namespace plume {
         bool isDeviceLost() const override {
             return device_lost_.load(std::memory_order_acquire);
         }
+        void resetCommandFence(RenderCommandFence *fence) override;
     };
 
     struct VulkanPool : RenderPool {

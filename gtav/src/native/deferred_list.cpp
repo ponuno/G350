@@ -150,15 +150,31 @@ void DeferredCommandList::Begin(RenderCommandList* target) {
 
 double DeferredCommandList::Finish() {
   auto start = std::chrono::steady_clock::now();
-  if (replayed_.load(std::memory_order_acquire) != appended_) {
-    waiting_.store(true, std::memory_order_seq_cst);
-    Wake();
-    std::unique_lock lock(mutex_);
-    while (replayed_.load(std::memory_order_acquire) != appended_)
-      done_cv_.wait_for(lock, std::chrono::milliseconds(1));
-    waiting_.store(false, std::memory_order_relaxed);
-  }
+  FinishTimeout(0);
   return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+}
+
+bool DeferredCommandList::FinishTimeout(uint32_t ms) {
+  if (replayed_.load(std::memory_order_acquire) == appended_) return true;
+  const auto start = std::chrono::steady_clock::now();
+  waiting_.store(true, std::memory_order_seq_cst);
+  Wake();
+  bool done = false;
+  {
+    std::unique_lock lock(mutex_);
+    for (;;) {
+      if (replayed_.load(std::memory_order_acquire) == appended_) {
+        done = true;
+        break;
+      }
+      if (ms && std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start)
+                        .count() >= int64_t(ms))
+        break;
+      done_cv_.wait_for(lock, std::chrono::milliseconds(1));
+    }
+  }
+  waiting_.store(false, std::memory_order_relaxed);
+  return done;
 }
 
 double DeferredCommandList::TakeBusyMs() { return busy_ms_.exchange(0); }

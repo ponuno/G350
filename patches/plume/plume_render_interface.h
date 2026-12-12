@@ -236,6 +236,12 @@ namespace plume {
         virtual bool isDeviceLost() const {
             return false;
         }
+        // G350: vkResetFences on a fence that waitForCommandFenceTimeout() just observed signaled.
+        // That variant does not reset (the unbounded one does), and a submit that re-signals an
+        // already-signaled fence is a driver error — the Mali blob loses the device at frame 3.
+        virtual void resetCommandFence(RenderCommandFence *fence) {
+            (void)fence;
+        }
 
         // Concrete implementation shortcuts.
         inline void executeCommandLists(const RenderCommandList *commandList, RenderCommandFence *signalFence = nullptr) {

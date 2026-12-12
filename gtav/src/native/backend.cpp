@@ -7500,6 +7500,11 @@ bool Backend::Init(RenderDevice* device) {
 // crash the blob), and Init() re-creates everything for the new device.
 void Backend::Shutdown() { impl_.reset(); }
 
+// Leaks every GPU object without any driver call. Used when a worker thread is stuck inside the lost
+// driver: destroying objects the stuck call still references would crash, and the destructor of the
+// thread's owner would join forever.
+void Backend::Detach() { (void)impl_.release(); }
+
 plume::RenderTexture* Backend::LastColorTarget(plume::RenderCommandList* list, uint32_t* descriptor) {
   if (!impl_) return nullptr;
   RenderTarget* best = nullptr;

@@ -32,6 +32,10 @@ class DeferredCommandList final : public plume::RenderCommandList {
   void Begin(plume::RenderCommandList* target);
   // Waits until every call so far is in `target`. Returns the ms the caller waited.
   double Finish();
+  // Same, but gives up after `ms` (0 = no limit) and returns false when the replay thread is still
+  // behind: it is then stuck inside a driver call (a lost Mali job blocks vkCmdDraw/vkCmdCopy) and
+  // the caller must abandon it instead of joining the thread in ~DeferredCommandList.
+  bool FinishTimeout(uint32_t ms);
   // ms the replay thread spent replaying since the last call.
   double TakeBusyMs();
 

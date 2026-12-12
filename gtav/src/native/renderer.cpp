@@ -618,6 +618,10 @@ class Renderer {
         preferred = name;
     }
     LoadPipelineCache();
+    if (const char* size = std::getenv("GTAV_NATIVE_SHOT_SIZE")) {
+      const int s = std::atoi(size);
+      if (s >= 16 && s <= 2048) shot_w_ = shot_h_ = uint32_t(s);
+    }
     preferred_device_ = std::move(preferred);
     return CreateDeviceObjects();
   }
@@ -697,6 +701,7 @@ class Renderer {
         // renderer into a zombie (swap waits timing out, the guest running ahead, then a crash).
         // Wait bounded, log and stop flushing this frame instead.
         const bool done = queue_cmd_->waitForCommandFenceTimeout(fence, 2000000000ull);
+        if (done) queue_cmd_->resetCommandFence(fence);
         if (!done) {
           REXLOG_ERROR("[native] flush segment unfinished after 2 s (GPU job lost?); last draw: {}; skipping further flushes this frame",
                        Backend::LastDrawInfo());
@@ -721,44 +726,76 @@ class Renderer {
   // VK_ERROR_DEVICE_LOST (a Mali job fault) cannot be recovered in place: the blob segfaults inside
   // vkQueueSubmit on the next submission and can hang the board. Drop every object of the lost
   // device and build a fresh one, so the guest keeps running and rendering resumes next frame.
-  bool RecreateDevice(const char* why) {
+  bool RecreateDevice(const char* why, bool abandon = false) {
     if (recreating_) return false;
     recreating_ = true;
-    REXLOG_WARN("[native] device lost ({}): re-creating the Vulkan device", why);
-    // With the loss latched, plume returns immediately from submits and waits, so both workers
-    // idle quickly. If one is still stuck inside the driver, stop here: destroying objects under a
-    // thread that may wake up in them would crash, and leaving the process alive would livelock.
-    if (!submitter_.DrainTimeout(3000) || !presenter_.DrainTimeout(3000)) {
-      REXLOG_ERROR("[native] a submit worker is stuck in the lost driver; stopping");
-      _exit(93);
+    REXLOG_WARN("[native] device lost ({}): re-creating the Vulkan device{}", why,
+                abandon ? " (a worker is stuck: leaking the old objects)" : "");
+    // Destroy calls (vkDestroyTexture/Buffer/Pipeline) block on a lost Mali device just like
+    // submits do — every re-creation that tried to free the old objects hung in the driver. Quarantine
+    // instead: leak the old device and its objects (the OS reclaims them at exit) and build a fresh
+    // one. Two leaked devices are the most a 1 GB board can hold, so stop after that.
+    static uint32_t leaked = 0;
+    if (++leaked > 2) {
+      REXLOG_ERROR("[native] third device loss: not enough memory to quarantine another device; stopping");
+      _exit(94);
     }
+    abandon = true;
+    if (!submitter_.DrainTimeout(3000) || !presenter_.DrainTimeout(3000)) abandon = true;
     for (uint32_t i = 0; i < Backend::kFramesInFlight; i++) in_flight_[i] = false;
     backend_ok_ = false;
-    backend_.Shutdown();  // textures, buffers, pipelines, descriptors of the old device
     list_ = nullptr;
     swap_target_ = nullptr;
     swap_image_ = 0;
-    for (uint32_t i = 0; i < Backend::kFramesInFlight; i++) {
-      lists_[i].reset();
-      present_lists_[i].reset();
-      fences_[i].reset();
-      acquires_[i].reset();
-      gpu_times_[i].reset();
-      gpu_timed_[i] = false;
+    if (abandon) {
+      if (deferred_) deferred_.release();  // ~DeferredCommandList joins its (stuck) replay thread
+      backend_.Detach();
+      for (auto& fb : framebuffers_) fb.release();
+      framebuffers_.clear();
+      for (auto& sem : release_) sem.release();
+      release_.clear();
+      for (auto& l : lists_) l.release();
+      for (auto& l : present_lists_) l.release();
+      for (auto& f : fences_) f.release();
+      for (auto& s : acquires_) s.release();
+      for (auto& q : gpu_times_) q.release();
+      swapchain_.release();
+      present_queue_.release();
+      queue_cmd_.release();
+      (void)device_.release();
+    } else {
+      backend_.Shutdown();  // textures, buffers, pipelines, descriptors of the old device
+      deferred_.reset();
+      framebuffers_.clear();
+      release_.clear();
+      for (uint32_t i = 0; i < Backend::kFramesInFlight; i++) {
+        lists_[i].reset();
+        present_lists_[i].reset();
+        fences_[i].reset();
+        acquires_[i].reset();
+        gpu_times_[i].reset();
+        gpu_timed_[i] = false;
+      }
+      swapchain_.reset();
+      present_queue_.reset();
+      queue_cmd_.reset();
+      device_.reset();
     }
-    deferred_.reset();
-    flick_tex_.reset();
-    flick_fb_.reset();
-    for (auto& rb : flick_rb_) rb.reset();
-    readback_.reset();
-    shot_tex_.reset();
-    shot_fb_.reset();
-    release_.clear();
-    framebuffers_.clear();
-    swapchain_.reset();
-    present_queue_.reset();
-    queue_cmd_.reset();
-    device_.reset();
+    if (abandon) {
+      flick_tex_.release();
+      flick_fb_.release();
+      for (auto& rb : flick_rb_) rb.release();
+      readback_.release();
+      shot_tex_.release();
+      shot_fb_.release();
+    } else {
+      flick_tex_.reset();
+      flick_fb_.reset();
+      for (auto& rb : flick_rb_) rb.reset();
+      readback_.reset();
+      shot_tex_.reset();
+      shot_fb_.reset();
+    }
     const bool ok = CreateDeviceObjects();
     recreating_ = false;
     if (!ok) {
@@ -901,6 +938,9 @@ class Renderer {
       }
       return;
     }
+    // The bounded wait does not reset the fence (the unbounded one does); a submit that re-signals
+    // a signaled fence is an error the blob turns into DEVICE_LOST, so reset it here.
+    queue_cmd_->resetCommandFence(fences_[slot].get());
     in_flight_[slot] = false;
     if (gpu_times_[slot] && gpu_timed_[slot]) {
       // GPU time of the slot's frame (first to last command of its main list) and the GPU idle
@@ -1436,7 +1476,21 @@ class Renderer {
     }
     plume::RenderTexture* front =
         backend_ok_ && !no_backend ? backend_.Execute(frame, record_list, &front_descriptor) : nullptr;
-    if (deferred) timing_.replay_wait_sum += deferred_->Finish();
+    if (deferred) {
+      // The replay thread turns the recorded calls into Vulkan commands. A lost Mali job blocks it
+      // inside the driver (vkCmdDraw/vkCmdCopy never return), so wait bounded: on a timeout the
+      // frame is dropped, the replay thread is abandoned and the device is re-created.
+      auto replay_start = std::chrono::steady_clock::now();
+      const bool replayed = deferred_->FinishTimeout(30000);
+      timing_.replay_wait_sum +=
+          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - replay_start).count();
+      if (!replayed) {
+        REXLOG_ERROR("[native] replay thread stuck in the driver for 30 s; last draw: {}; re-creating",
+                     Backend::LastDrawInfo());
+        RecreateDevice("stuck replay thread", true);
+        return false;  // the frame's list was never completed: drop it and continue with the new device
+      }
+    }
     // The frame's rendering goes to the GPU now, in a command buffer of its own; only the copy
     // into the window waits for a drawable. As one submission, the whole frame waited for the
     // swap chain image (MoltenVK: ~4 ms of GPU idle per frame on the M1).
@@ -1524,6 +1578,7 @@ class Renderer {
         // readback buffer can be mapped.
         if (queue_cmd_->waitForCommandFenceTimeout(fences_[slot].get(), 5000000000ull)) {
           WriteShot(frame.index, ab_slot_phase_[slot]);
+          queue_cmd_->resetCommandFence(fences_[slot].get());
           in_flight_[slot] = false;  // the fence was consumed by the wait above
         } else {
           device_lost_requested_.store(true, std::memory_order_release);
@@ -1548,24 +1603,24 @@ class Renderer {
       // and write it as PPM once the fence passed.
       if (!shot_tex_) {
         shot_tex_ = device_->createTexture(
-            plume::RenderTextureDesc::ColorTarget(kShotW, kShotH, plume::RenderFormat::R8G8B8A8_UNORM));
+            plume::RenderTextureDesc::ColorTarget(shot_w_, shot_h_, plume::RenderFormat::R8G8B8A8_UNORM));
         const plume::RenderTexture* color = shot_tex_.get();
         plume::RenderFramebufferDesc fb;
         fb.colorAttachments = &color;
         fb.colorAttachmentsCount = 1;
         shot_fb_ = device_->createFramebuffer(fb);
-        readback_ = device_->createBuffer(plume::RenderBufferDesc::ReadbackBuffer(uint64_t(kShotW) * kShotH * 4));
+        readback_ = device_->createBuffer(plume::RenderBufferDesc::ReadbackBuffer(uint64_t(shot_w_) * shot_h_ * 4));
       }
       list_->barriers(plume::RenderBarrierStage::GRAPHICS,
                       plume::RenderTextureBarrier(shot_tex_.get(), plume::RenderTextureLayout::COLOR_WRITE));
       list_->setFramebuffer(shot_fb_.get());
-      list_->setViewports(plume::RenderViewport(0, 0, float(kShotW), float(kShotH)));
-      list_->setScissors(plume::RenderRect(0, 0, int32_t(kShotW), int32_t(kShotH)));
+      list_->setViewports(plume::RenderViewport(0, 0, float(shot_w_), float(shot_h_)));
+      list_->setScissors(plume::RenderRect(0, 0, int32_t(shot_w_), int32_t(shot_h_)));
       backend_.Blit(list_, front_descriptor, plume::RenderFormat::R8G8B8A8_UNORM);
       list_->barriers(plume::RenderBarrierStage::COPY,
                       plume::RenderTextureBarrier(shot_tex_.get(), plume::RenderTextureLayout::COPY_SOURCE));
       list_->copyTextureRegion(plume::RenderTextureCopyLocation::PlacedFootprint(
-                                   readback_.get(), plume::RenderFormat::R8G8B8A8_UNORM, kShotW, kShotH, 1, kShotW),
+                                   readback_.get(), plume::RenderFormat::R8G8B8A8_UNORM, shot_w_, shot_h_, 1, shot_w_),
                                plume::RenderTextureCopyLocation::Subresource(shot_tex_.get()));
       list_->barriers(plume::RenderBarrierStage::GRAPHICS,
                       plume::RenderTextureBarrier(target, plume::RenderTextureLayout::COLOR_WRITE));
@@ -1727,8 +1782,8 @@ class Renderer {
                                      : fmt::format("{}/native_{:06}.ppm", ShotDir(), index);
     const uint8_t* px = static_cast<const uint8_t*>(readback_->map());
     if (FILE* f = std::fopen(path.c_str(), "wb")) {
-      std::fprintf(f, "P6\n%u %u\n255\n", kShotW, kShotH);
-      for (uint32_t i = 0; i < kShotW * kShotH; i++) std::fwrite(px + 4 * i, 1, 3, f);
+      std::fprintf(f, "P6\n%u %u\n255\n", shot_w_, shot_h_);
+      for (uint32_t i = 0; i < shot_w_ * shot_h_; i++) std::fwrite(px + 4 * i, 1, 3, f);
       std::fclose(f);
     }
     readback_->unmap();
@@ -2009,6 +2064,10 @@ class Renderer {
   std::vector<std::unique_ptr<plume::RenderFramebuffer>> framebuffers_;
 
   Backend backend_;
+  // Screenshot size. 1280x720 crashes the Mali blob: one 1280x720 copyTextureRegion returns
+  // DEVICE_LOST on this driver (the same defect that forces tiled writebacks). GTAV_NATIVE_SHOT_SIZE
+  // (e.g. 128) picks a small capture; a tiled copy would be the full-resolution fix.
+  uint32_t shot_w_ = 1280, shot_h_ = 720;
   std::string preferred_device_;   // device name match used by createDevice (also on re-creation)
   bool recreating_ = false;        // a lost device is being replaced
   std::atomic<bool> device_lost_requested_{false};  // a submit worker saw the loss latch
