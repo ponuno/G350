@@ -5106,7 +5106,6 @@ struct Backend::Impl {
       return e ? uint32_t(std::strtoul(e, nullptr, 10)) : 0u;
     }();
     if (max_draws_per_frame && draws_this_frame >= max_draws_per_frame) return;
-    draws_this_frame++;
     if (skip_frames.second && f.index >= skip_frames.first && f.index <= skip_frames.second) {
       skipped_draws_once = true;
       static uint32_t skip_window_logged = 0;
@@ -5313,6 +5312,32 @@ struct Backend::Impl {
     }
     if (depth && !depth->texture) {
       skip_draw("depth target allocation failed");
+      return;
+    }
+    // GTAV_SKIP_TARGET_FMT=<plume format>[,<format>...]: drop draws whose active colour target has
+    // one of these formats. The shadow passes fill the first few hundred draws of the frame and hide
+    // the HDR pass; skipping them lets the per-frame draw budget (counted over issued draws) reach it.
+    static const std::array<uint32_t, 8> skip_target_fmts = [] {
+      uint32_t out[8] = {};
+      const char* e = std::getenv("GTAV_SKIP_TARGET_FMT");
+      if (e) {
+        uint32_t n = 0;
+        while (*e && n < 8) {
+          out[n++] = uint32_t(std::strtoul(e, nullptr, 0));
+          while (*e && *e != ',') e++;
+          if (*e == ',') e++;
+        }
+      }
+      return std::array<uint32_t, 8>{out[0], out[1], out[2], out[3], out[4], out[5], out[6], out[7]};
+    }();
+    bool skip_by_fmt = false;
+    for (uint32_t i = 0; i < count && !skip_by_fmt; i++) {
+      if (!color[i]) continue;
+      for (uint32_t f : skip_target_fmts)
+        if (f != 0xFFFFFFFFu && f != 0 && uint32_t(color[i]->format) == f) skip_by_fmt = true;
+    }
+    if (skip_by_fmt) {
+      skip_draw("target format");
       return;
     }
     if (redirect2x) vp = RenderViewport(vp.x * 2, vp.y * 2, vp.width * 2, vp.height * 2, vp.minDepth, vp.maxDepth);
@@ -6165,6 +6190,7 @@ struct Backend::Impl {
       }
     }
     if (rect_cpu) {
+      draws_this_frame++;
       list->drawInstanced(uint32_t(rect_src.size() / 3) * 6, 1, 0, 0);
     } else if (d.primitive == 13 || d.primitive == 5) {
       // Quad list -> triangle list (0 1 2, 0 2 3 per quad); triangle fan -> triangle list (0 i i+1:
@@ -6195,6 +6221,7 @@ struct Backend::Impl {
       }
       RenderIndexBufferView view(RenderBufferReference(a.buffer, a.offset), tris * 3 * 4, RenderFormat::R32_UINT);
       BindIndexBuffer(list, view);
+      draws_this_frame++;
       list->drawIndexedInstanced(tris * 3, 1, 0, d.indexed ? d.base_vertex - int32_t(snap_first) : 0, 0);
     } else if (d.indexed) {
       if (!index_data || !index_bytes) {
@@ -6232,8 +6259,10 @@ struct Backend::Impl {
           REXLOG_INFO("[native] ibdbg frame {} vs {:016X} off {:#x} size {} unit {} ref {} first {} count {}", f.index,
                       d.vs_hash, view.buffer.offset, view.size, unit, view.buffer.ref != nullptr, first_index, d.count);
       }
+      draws_this_frame++;
       list->drawIndexedInstanced(d.count, 1, first_index, d.base_vertex - int32_t(snap_first), 0);
     } else {
+      draws_this_frame++;
       list->drawInstanced(draw_count, 1, d.start - snap_first, 0);
     }
     // GTAV_FLUSH_EVERY_DRAW=1: end+submit+wait after every draw and log it, so the last logged draw
