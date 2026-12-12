@@ -720,6 +720,7 @@ class Renderer {
     }
     REXLOG_INFO("[native] init: done");
     if (!backend_ok_) REXLOG_ERROR("[native] backend init failed; showing clear color only");
+    StartWatchdog();
     return true;
   }
 
@@ -1283,6 +1284,8 @@ class Renderer {
   // Returns false if the frame was not recorded (minimized/background).
   bool Present(const FramePacket& frame) {
     flush_broken_.store(false, std::memory_order_release);
+    frame_progress_.fetch_add(1, std::memory_order_release);
+    last_progress_ns_.store(NowNs(), std::memory_order_release);
     // A fence timed out or the driver latched VK_ERROR_DEVICE_LOST: replace the device before this
     // frame touches it (the blob segfaults inside vkQueueSubmit once the GPU is gone).
     if (device_lost_requested_.load(std::memory_order_acquire) ||
@@ -2071,6 +2074,40 @@ class Renderer {
   std::string preferred_device_;   // device name match used by createDevice (also on re-creation)
   bool recreating_ = false;        // a lost device is being replaced
   std::atomic<bool> device_lost_requested_{false};  // a submit worker saw the loss latch
+  std::atomic<uint64_t> frame_progress_{0};         // watchdog: frames started
+  std::atomic<uint64_t> last_progress_ns_{0};       // watchdog: when the last frame started
+
+  // A render thread blocked inside a lost Mali driver call cannot recover and the board then hangs
+  // hard (power cycle needed). A thread that only reads two atomics can at least end the process:
+  // the launcher sees it exit, the console stays alive, and the log says why.
+  void StartWatchdog() {
+    static bool started = false;
+    if (started) return;  // once per process (a re-created device must not start another thread)
+    started = true;
+    const char* e = std::getenv("GTAV_NATIVE_WATCHDOG_SECS");
+    const uint64_t limit = uint64_t(e ? std::max(30, std::atoi(e)) : 300) * 1000000000ull;
+    std::thread([this, limit] {
+      PinToBigCores();
+      uint64_t seen = 0;
+      for (;;) {
+        std::this_thread::sleep_for(std::chrono::seconds(5));
+        const uint64_t now = frame_progress_.load(std::memory_order_acquire);
+        if (now != seen) {
+          seen = now;
+          continue;
+        }
+        const uint64_t stamp = last_progress_ns_.load(std::memory_order_acquire);
+        if (stamp == 0) continue;
+        const uint64_t idle = NowNs() - stamp;
+        if (idle <= limit) continue;
+        REXLOG_ERROR("[native] watchdog: no frame for {} s (render thread stuck in the driver); "
+                     "stopping instead of hanging the console",
+                     idle / 1000000000ull);
+        std::fflush(nullptr);
+        _exit(95);
+      }
+    }).detach();
+  }
   static constexpr uint32_t kShotW = 1280, kShotH = 720;
   // Flicker catcher (--gtav_native_flicker_catch).
   std::unique_ptr<plume::RenderTexture> flick_tex_;
