@@ -6282,9 +6282,14 @@ struct Backend::Impl {
     const int32_t dump_base = REXCVAR_GET(gtav_native_dump_rt);
     if (dumping && dump_any) {
       // Skip the shadow passes (R16G16_SNORM): with a per-frame draw cap they fill every snapshot
-      // slot and the colour target the frame actually renders is never reached.
+      // slot and the colour target the frame actually renders is never reached. GTAV_NATIVE_DUMP_ANY_SKIP
+      // skips the first N draws of the frame as well (the colour pass starts after the shadow ones).
+      static const uint32_t dump_any_skip = [] {
+        const char* e = std::getenv("GTAV_NATIVE_DUMP_ANY_SKIP");
+        return e ? uint32_t(std::strtoul(e, nullptr, 10)) : 0u;
+      }();
       for (uint32_t i = 0; i < count; i++)
-        if (color[i] && color[i]->format != RenderFormat::R16G16_SNORM) {
+        if (color[i] && color[i]->format != RenderFormat::R16G16_SNORM && stat_draws > dump_any_skip) {
           dump_slot = int(i);
           break;
         }
