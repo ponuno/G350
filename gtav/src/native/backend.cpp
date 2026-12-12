@@ -5020,6 +5020,25 @@ struct Backend::Impl {
     // the native renderer from one in the emulated GPU command processor.
     static const bool skip_all_draws = std::getenv("GTAV_NATIVE_SKIP_ALL_DRAWS") != nullptr;
     if (skip_all_draws) return;
+    // GTAV_NATIVE_SKIP_DRAW_FRAMES=a:b: drop native draws only inside a guest-frame window. The
+    // world transition (streaming + dozens of new render targets) is where the blob faults
+    // (JOB_READ_FAULT); the guest reaches the open world without our draws (verified with
+    // GTAV_NATIVE_SKIP_ALL_DRAWS, alive at frame 4050), so rendering is resumed after the window.
+    static const std::pair<uint64_t, uint64_t> skip_frames = [] {
+      std::pair<uint64_t, uint64_t> r{0, 0};
+      if (const char* e = std::getenv("GTAV_NATIVE_SKIP_DRAW_FRAMES")) {
+        unsigned long long a = 0, b = 0;
+        if (std::sscanf(e, "%llu:%llu", &a, &b) == 2 && b >= a && b) r = {a, b};
+      }
+      return r;
+    }();
+    if (skip_frames.second && f.index >= skip_frames.first && f.index <= skip_frames.second) {
+      static uint32_t skip_window_logged = 0;
+      if (skip_window_logged++ == 0)
+        REXLOG_INFO("[native] skip window: dropping native draws for guest frames {}..{}",
+                    (unsigned long long)skip_frames.first, (unsigned long long)skip_frames.second);
+      return;
+    }
     // Bisecting JOB_READ_FAULT by render target: GTAV_ONLY_TARGET=<hex> keeps one target base,
     // GTAV_SKIP_TARGET=<hex> drops it (both compare the guest colour-0 base).
     static const uint32_t only_target = [] {
