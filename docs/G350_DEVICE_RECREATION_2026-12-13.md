@@ -24,7 +24,30 @@ Date: 2026-12-13. Board: RK3326, 1 GB, libmali g29p1 + kbase r54p3.
 
 Build: `build-g350/gtav_fast`, md5 `5c2e6bb629079a04f2d58f9c85d7b637`.
 
-## Verified on the device (2026-12-13, 05:23)
+## Verified on the device (2026-12-13, 06:41) — full chain
+
+```
+frame 1800..2250 .. 2361             <- with --gtav_native_record_thread=true
+frame 2361 lost draws: 352 pipelines compiling
+replay thread stuck in the driver for 30 s; last draw: frame 2361 vs E7F6… count 160 prim 13
+device lost (stuck replay thread): re-creating the Vulkan device (a worker is stuck: leaking…)
+using Mali-G31 / device caps / init: swap chain 640x480      <- new device up, twice
+third device loss: not enough memory to quarantine another device; stopping   (clean exit 94)
+```
+
+* The 30 s `DeferredCommandList::FinishTimeout` detects a replay thread blocked inside the driver
+  and triggers the recreation from the render thread — the requested mechanism works.
+* Two device re-creations completed (`3x using Mali-G31`, `2x device re-created`).
+* The process stops cleanly at the third loss instead of hanging or crashing the board.
+* No PPM yet: the guest never reaches a shot frame *after* a frame completes (shots at multiples of
+  150; the loss is at 2361, the next shot would be 2400).
+
+A bug found on the way, worth naming: `waitForCommandFenceTimeout()` (ours) does not reset the fence
+the way plume's unbounded `waitForCommandFence()` does, so every later submit re-signalled a signaled
+fence and the blob answered with `DEVICE_LOST` at frame 3. `RenderCommandQueue::resetCommandFence()`
+now exists and `Retire()`, the flush path and the offscreen screenshot path call it. That is why the
+same build reached frame 2361 instead of dying at frame 3.
+
 
     [warning] device lost (lost job): re-creating the Vulkan device
     (process alive 7 minutes later; no SIGSEGV, no board hang)
