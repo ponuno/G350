@@ -3291,10 +3291,10 @@ struct Backend::Impl {
     dc.renderTargetFormat[0] = RenderFormat::R32_FLOAT;
     dc.renderTargetBlend[0] = RenderBlendDesc::Copy();
     depth_copy_pipeline = device->createGraphicsPipeline(dc);
-    // GTAV_NO_PIPELINE_WARMUP=1: the warmer compiles the recorded pipelines on 4 worker threads
-    // while the render thread submits. On the Mali blob a concurrent vkCreateGraphicsPipelines
-    // storm is a JOB_READ_FAULT suspect (the faults always start where new pipelines appear).
-    if (std::getenv("GTAV_NO_PIPELINE_WARMUP") == nullptr) {
+    // GTAV_PIPELINE_WARMUP=1 enables the warmer. It is opt-in on the G350: its four worker threads
+    // compile against the device pointer and keep it alive across a device re-creation (they crash
+    // after the old device is destroyed), and the cache costs ~40 MB of heap on a 1 GB board.
+    if (std::getenv("GTAV_PIPELINE_WARMUP") != nullptr) {
       std::string dir = REXCVAR_GET(gtav_native_spirv_dir);
       pipeline_warmer.Start(device, layout.get(), rect_gs ? rectlist_gs.get() : nullptr,
                             ExeDir() / "shader_cache" / "pipelines.bin", dir.empty() ? DefaultSpirvDir() : dir);

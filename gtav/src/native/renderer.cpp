@@ -888,13 +888,17 @@ class Renderer {
   // Waits for the slot's previous frame and recycles what it left behind.
   void Retire(uint32_t slot) {
     if (!in_flight_[slot]) return;
-    // Bounded: a job that faulted never signals its fence, and waiting forever turned the renderer
-    // into a zombie (the guest ran ahead until the board hung). On a timeout the frame is abandoned
-    // and the device is re-created before the next submission.
-    if (!queue_cmd_->waitForCommandFenceTimeout(fences_[slot].get(), 3000000000ull)) {
+    // Bounded, but generous: the world transition legitimately takes 20-40 s per frame on this
+    // board (shader compilation), so a short timeout would destroy a healthy device. Only the
+    // driver's own DEVICE_LOST latch is trusted as a loss; a slow-but-signalling frame just logs.
+    if (!queue_cmd_->waitForCommandFenceTimeout(fences_[slot].get(), 120000000000ull)) {
       in_flight_[slot] = false;
-      REXLOG_ERROR("[native] frame fence did not signal; last draw: {}", Backend::LastDrawInfo());
-      device_lost_requested_.store(true, std::memory_order_release);
+      if (queue_cmd_->isDeviceLost()) {
+        REXLOG_ERROR("[native] frame fence lost with DEVICE_LOST; last draw: {}", Backend::LastDrawInfo());
+        device_lost_requested_.store(true, std::memory_order_release);
+      } else {
+        REXLOG_WARN("[native] frame fence still unsignalled after 120 s (slow frame), continuing");
+      }
       return;
     }
     in_flight_[slot] = false;
