@@ -24,6 +24,25 @@ Date: 2026-12-13. Board: RK3326, 1 GB, libmali g29p1 + kbase r54p3.
 
 Build: `build-g350/gtav_fast`, md5 `5c2e6bb629079a04f2d58f9c85d7b637`.
 
+## Verified on the device (2026-12-13, 05:23)
+
+    [warning] device lost (lost job): re-creating the Vulkan device
+    (process alive 7 minutes later; no SIGSEGV, no board hang)
+    vkQueueSubmit: DEVICE_LOST latched; further submissions are skipped   <- the new device faulted too
+
+So the recovery path works: the loss is detected through the driver's latch, the device and every
+object are re-created, and the process keeps running. Two things had to be fixed for that:
+
+* the pipeline warmer's four worker threads held the old device and crashed in `std::set<std::string>`
+  right after the teardown (`PipelineWarmer::Start` worker). The warmer is now opt-in
+  (`GTAV_PIPELINE_WARMUP=1`) — it also costs ~40 MB of heap on a 1 GB board.
+* `Retire()`'s fence wait is 120 s (was 3 s): a transition frame legitimately takes 20-40 s here, so
+  a short timeout destroyed a *healthy* device at frame 3. Only `isDeviceLost()` triggers recovery.
+
+After the re-creation the same world content faults the fresh device again, so frames stop (submits
+are skipped by the latch) but the console stays alive — which is the expected behaviour for a
+deterministically bad binding: recovery turns a crash into "no picture", it does not fix the binding.
+
 ## Why it does not trigger yet
 
 The failure on this board is not a fence that never signals: the render thread **hangs inside a
