@@ -1576,6 +1576,16 @@ class Renderer {
         queue_cmd_->executeCommandLists(&l, 1, nullptr, 0, nullptr, 0, fence);
       });
       in_flight_[slot] = true;
+      // A dump frame's readback must be written here: the normal path does it in Present after the
+      // acquire, which the offscreen capture path never reaches (that is why frame dumps only ever
+      // produced their texture .bin files and no PPMs).
+      if (backend_ok_ && backend_.Dumping()) {
+        if (queue_cmd_->waitForCommandFenceTimeout(fences_[slot].get(), 5000000000ull)) {
+          queue_cmd_->resetCommandFence(fences_[slot].get());
+          in_flight_[slot] = false;  // the fence was consumed by the wait above
+        }
+        backend_.WriteDump();
+      }
       if (offscreen_shot && shot_desc) {
         // Synchronous: screenshots are rare (every GTAV_SHOT_SECS) and need the fence before the
         // readback buffer can be mapped.

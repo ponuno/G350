@@ -2110,7 +2110,7 @@ struct Backend::Impl {
     // GTAV_NATIVE_DUMP_ANY only needs a handful of per-draw snapshots; the full 320-slot readback
     // is 640x360x4x320 = 294 MB and never allocated on the 1 GB board.
     static const bool any = std::getenv("GTAV_NATIVE_DUMP_ANY") != nullptr;
-    if (any) return 8;
+    if (any) return 24;  // 640x360x4x24 = 22 MB: enough for the draw snapshots plus texture dumps
     return 170 + uint32_t(std::max(150, REXCVAR_GET(gtav_native_dump_rt_count)));
   }
   std::unique_ptr<RenderTexture> dump_tex;
@@ -2242,11 +2242,26 @@ struct Backend::Impl {
     if (!t.texture) return false;
     if (t.descriptor >= kFirstTextureDescriptor) return true;
     if (!t.view) t.view = t.texture->createTextureView(RenderTextureViewDesc::Texture2D(t.format));
-    if (!t.view) return false;
+    if (!t.view) {
+      static uint32_t logged_view = 0;
+      if (logged_view++ < 12)
+        REXLOG_WARN("[native] target descriptor: view creation failed ({}x{} fmt {} depth {})",
+                    t.width, t.height, uint32_t(t.format), t.depth);
+      return false;
+    }
     const uint32_t d = AllocDescriptor();
-    if (d < kFirstTextureDescriptor) return false;
+    if (d < kFirstTextureDescriptor) {
+      static uint32_t logged_alloc = 0;
+      if (logged_alloc++ < 12)
+        REXLOG_WARN("[native] target descriptor: heap exhausted (next {} limit {} free {})",
+                    next_descriptor, kTextureDescriptors, free_descriptors.size());
+      return false;
+    }
     t.descriptor = d;
     texture_set->setTexture(d, t.texture.get(), RenderTextureLayout::SHADER_READ, t.view.get());
+    static uint32_t logged_ok = 0;
+    if (logged_ok++ < 4)
+      REXLOG_INFO("[native] target descriptor: {} for {}x{} fmt {}", d, t.width, t.height, uint32_t(t.format));
     return true;
   }
 
@@ -6272,6 +6287,11 @@ struct Backend::Impl {
         ++rt_draws_seen > uint32_t(std::max(0, REXCVAR_GET(gtav_native_dump_rt_skip)))) {
       per_draw_budget--;
       dump_log += fmt::format("  -> snapshot {} after this draw (target {})\n", dump_infos.size(), dump_slot);
+      static uint32_t dump_tgt_logged = 0;
+      if (dump_tgt_logged++ < 12)
+        REXLOG_INFO("[native] frame dump: snapshot {} of draw {} (slot {} {}x{} fmt {})", dump_infos.size(),
+                    stat_draws, dump_slot, color[dump_slot]->width, color[dump_slot]->height,
+                    uint32_t(color[dump_slot]->format));
       DumpTarget(list, color[dump_slot], 0x100 + per_draw_budget);
     }
     // Dump frame: snapshot 16_16 (shadow) targets after their first draws.
@@ -7609,6 +7629,9 @@ RenderTexture* Backend::Execute(const FramePacket& f, RenderCommandList* list, u
   s.dumping = requested || (dump_at > 0 && f.index >= uint64_t(dump_at) && s.dump_frame == 0);
   if (s.dumping) {
     s.dump_frame = f.index;
+    REXLOG_INFO("[native] frame dump: dumping frame {} (dump_rt {:X}, any {}, draws so far {})",
+                f.index, uint32_t(REXCVAR_GET(gtav_native_dump_rt)),
+                std::getenv("GTAV_NATIVE_DUMP_ANY") ? "on" : "off", s.stat_draws);
     s.dump_infos.clear();
     s.dump_log.clear();
     s.dump_draws.clear();
