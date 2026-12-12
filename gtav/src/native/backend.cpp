@@ -2267,12 +2267,25 @@ struct Backend::Impl {
 
   void DumpTarget(RenderCommandList* list, RenderTarget* t, uint32_t index) {
     InvalidateDrawState();
-    if (!t || !EnsureTargetDescriptor(*t)) return;
+    if (!t || !t->texture) return;
+    RenderTarget* dump = t;
+    if (t->msaa) {
+      // An MSAA attachment cannot be sampled: resolve it into the 1x scratch the alias path uses and
+      // snapshot that (this is what the world colour pass renders into at a 128-draw cap).
+      RenderTarget& scratch = MsaaScratch(t);
+      if (!scratch.texture) return;
+      Transition(list, t->texture.get(), RenderTextureLayout::RESOLVE_SOURCE);
+      Transition(list, scratch.texture.get(), RenderTextureLayout::RESOLVE_DEST);
+      list->resolveTextureRegion(scratch.texture.get(), 0, 0, t->texture.get(), nullptr);
+      Transition(list, scratch.texture.get(), RenderTextureLayout::SHADER_READ);
+      dump = &scratch;
+    }
+    if (!EnsureTargetDescriptor(*dump)) return;
     uint32_t words[6] = {};
-    Transition(list, t->texture.get(), RenderTextureLayout::SHADER_READ);
+    Transition(list, dump->texture.get(), RenderTextureLayout::SHADER_READ);
     // GTAV_NATIVE_DUMP_ALPHA=1: per-draw snapshots (indices 0x100+) show the alpha channel.
     static const bool alpha_view = std::getenv("GTAV_NATIVE_DUMP_ALPHA") != nullptr;
-    DumpTexture(list, t->descriptor, uint32_t(t->format), t->width, t->height, 0xEEEE0000 | index,
+    DumpTexture(list, dump->descriptor, uint32_t(dump->format), dump->width, dump->height, 0xEEEE0000 | index,
                 0xF00000 | index, words, alpha_view && index >= 0x100);
   }
 
@@ -6302,9 +6315,9 @@ struct Backend::Impl {
       dump_log += fmt::format("  -> snapshot {} after this draw (target {})\n", dump_infos.size(), dump_slot);
       static uint32_t dump_tgt_logged = 0;
       if (dump_tgt_logged++ < 12)
-        REXLOG_INFO("[native] frame dump: snapshot {} of draw {} (slot {} {}x{} fmt {})", dump_infos.size(),
-                    stat_draws, dump_slot, color[dump_slot]->width, color[dump_slot]->height,
-                    uint32_t(color[dump_slot]->format));
+        REXLOG_INFO("[native] frame dump: snapshot {} of draw {} (slot {} {}x{} fmt {} base {:X} msaa {})",
+                    dump_infos.size(), stat_draws, dump_slot, color[dump_slot]->width, color[dump_slot]->height,
+                    uint32_t(color[dump_slot]->format), regs::Color(r, dump_slot).base, color[dump_slot]->msaa);
       DumpTarget(list, color[dump_slot], 0x100 + per_draw_budget);
     }
     // Dump frame: snapshot 16_16 (shadow) targets after their first draws.
