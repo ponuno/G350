@@ -1,5 +1,6 @@
 // gtav - native renderer: present blit (guest front buffer -> swapchain). Uses the backend's
-// pipeline layout: texture heap in set 0, samplers in set 3, descriptor indices as push constants.
+// pipeline layout: texture heap in set 0, samplers in set 1, descriptor indices as push constants.
+// (three sets: PanVK reports maxBoundDescriptorSets = 4)
 
 struct PushConstants {
     uint TextureIndex;
@@ -13,7 +14,7 @@ struct PushConstants {
 [[vk::push_constant]] ConstantBuffer<PushConstants> g_Push;
 Texture2D<float4> g_Textures[64] : register(t0, space0);
 Texture2D<uint4> g_UintTextures[64] : register(t0, space0);  // same heap, integer views (stencil)
-SamplerState g_Samplers[32] : register(s0, space3);
+SamplerState g_Samplers[32] : register(s0, space1);
 
 void VSMain(uint id : SV_VertexID, out float4 position : SV_Position, out float2 uv : TEXCOORD0) {
     uv = float2((id << 1) & 2, id & 2);
