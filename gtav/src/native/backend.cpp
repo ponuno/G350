@@ -6265,9 +6265,9 @@ struct Backend::Impl {
                                views[i].size, bsz);
       }
       std::string detail = fmt::format(
-          "push {:#x}/{:#x}/{:#x} addr {} target {:08X} {}x{} scale {:.3f} depth {}x{} vp {:.1f},{:.1f} "
+          "push {:#x}/{:#x}/{:#x} addr {} d#{} target {:08X} {}x{} scale {:.3f} depth {}x{} vp {:.1f},{:.1f} "
           "{:.1f}x{:.1f} sc {}x{} count {} prim {} {} ib {:08X}/{} first {} ilv {} streams{}",
-          push[0], push[1], push[2], addr, d.render_targets[0], count ? color[0]->width : 0,
+          push[0], push[1], push[2], addr, draws_this_frame, d.render_targets[0], count ? color[0]->width : 0,
           count ? color[0]->height : 0, count ? color[0]->scale : 1.0f, depth ? depth->width : 0,
           depth ? depth->height : 0, vp.x, vp.y, vp.width, vp.height, scissor.right - scissor.left,
           scissor.bottom - scissor.top, draw_count, d.primitive, d.indexed ? "idx" : "arr", d.index_address,
