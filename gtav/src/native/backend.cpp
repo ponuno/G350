@@ -69,6 +69,13 @@
 #else
 #define GTAV_MOBILE 0
 #endif
+// PanVK reports maxBoundDescriptorSets = 4 (the Vulkan minimum), so the guest layouts use three sets:
+// 0 = texture heap, 1 = sampler heap, 2 = upload ring. tools/g350/renumber_sets.py rewrites the guest
+// SPIR-V to this mapping; the stock shaders' sets (0/1/2 textures, 3 samplers, 4 ring) need five.
+constexpr uint32_t kTextureSetIndex = 0;
+constexpr uint32_t kSamplerSetIndex = 1;
+constexpr uint32_t kRingSetIndex = 2;
+
 // Constants from uniform buffers (set 4) instead of device-address loads: the shader_common path
 // Android uses, also selectable on other platforms where the driver rejects PhysicalStorageBuffer
 // shaders (the Mali-G31 blob here). Off if the env var is unset.
@@ -77,8 +84,8 @@ static bool UseUboConstants() {
   return on;
 }
 
-// What the module declares at set 4 binding 0: 0 none, 1 storage buffer (SSBO), 2 2D storage image,
-// 3 texel buffer (Dim=Buffer image, sampled). The census shaders mostly use one of these.
+// What the module declares at set 2 (kRingSetIndex) binding 0: 0 none, 1 storage buffer (SSBO), 2 2D
+// storage image, 3 texel buffer (Dim=Buffer image, sampled). The census shaders mostly use one of these.
 static int SpirvSet4Kind(const uint8_t* data, size_t size) {
   // GTAV_CENSUS_LEGACY=1 reproduces the pre-fix classification (always "no set 4"): the draw
   // then takes the base layout and pushes device addresses. Kept for the A/B that showed the
@@ -109,7 +116,7 @@ static int SpirvSet4Kind(const uint8_t* data, size_t size) {
     i += count;
   }
   for (const auto& [id, set] : set_of) {
-    if (set != 4) continue;
+    if (set != kRingSetIndex) continue;
     auto v = type_of_var.find(id);
     if (v == type_of_var.end()) continue;
     auto p = ptr_to.find(v->second);
@@ -1113,6 +1120,7 @@ struct PipelineJob {
   std::vector<RenderInputSlot> slots;
   RenderSpecConstant spec{0, 0};
   RenderSpecConstant specs[2];
+  uint64_t vs_hash = 0, ps_hash = 0;  // for GTAV_PIPEDBG diagnostics
   std::unique_ptr<RenderPipeline> result;
   std::atomic<bool> done{false};
 };
@@ -1155,6 +1163,11 @@ class PipelineCompiler {
         queue_.pop_front();
       }
       auto t0 = std::chrono::steady_clock::now();
+      if (std::getenv("GTAV_PIPEDBG")) {
+        static std::atomic<uint32_t> n{0};
+        REXLOG_INFO("[native] pipedbg compiling vs {:016X} ps {:016X} rt {}", job->vs_hash, job->ps_hash,
+                    uint32_t(job->desc.renderTargetFormat[0]));
+      }
       job->result = device->createGraphicsPipeline(job->desc);
       job->done.store(true, std::memory_order_release);
       double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -2350,10 +2363,8 @@ struct Backend::Impl {
     list->setGraphicsPipelineLayout(layout.get());
     list->setPipeline(pipeline.get());
     list->setGraphicsDescriptorSet(texture_set.get(), 0);
-    list->setGraphicsDescriptorSet(texture_set.get(), 1);
-    list->setGraphicsDescriptorSet(texture_set.get(), 2);
-    list->setGraphicsDescriptorSet(sampler_set.get(), 3);
-    if (RenderDescriptorSet* ring = RingSet()) list->setGraphicsDescriptorSet(ring, 4);
+    list->setGraphicsDescriptorSet(sampler_set.get(), 1);
+    if (RenderDescriptorSet* ring = RingSet()) list->setGraphicsDescriptorSet(ring, 2);
     uint32_t push[2] = {descriptor, blit_sampler};
     list->setGraphicsPushConstants(0, push, 0, sizeof(push));
     list->drawInstanced(3, 1, 0, 0);
@@ -2387,10 +2398,8 @@ struct Backend::Impl {
     list->setGraphicsPipelineLayout(layout.get());
     list->setPipeline(digits_pipeline.get());
     list->setGraphicsDescriptorSet(texture_set.get(), 0);
-    list->setGraphicsDescriptorSet(texture_set.get(), 1);
-    list->setGraphicsDescriptorSet(texture_set.get(), 2);
-    list->setGraphicsDescriptorSet(sampler_set.get(), 3);
-    if (RenderDescriptorSet* ring = RingSet()) list->setGraphicsDescriptorSet(ring, 4);
+    list->setGraphicsDescriptorSet(sampler_set.get(), 1);
+    if (RenderDescriptorSet* ring = RingSet()) list->setGraphicsDescriptorSet(ring, 2);
     int32_t push[4] = {int32_t(value), int32_t(scale), x, y};
     list->setGraphicsPushConstants(0, push, 0, sizeof(push));
     list->drawInstanced(3, 1, 0, 0);
@@ -2457,10 +2466,8 @@ struct Backend::Impl {
     if (!menu_pipeline) return;  // the driver refused the menu shader
     list->setPipeline(menu_pipeline.get());
     list->setGraphicsDescriptorSet(texture_set.get(), 0);
-    list->setGraphicsDescriptorSet(texture_set.get(), 1);
-    list->setGraphicsDescriptorSet(texture_set.get(), 2);
-    list->setGraphicsDescriptorSet(sampler_set.get(), 3);
-    if (RenderDescriptorSet* ring = RingSet()) list->setGraphicsDescriptorSet(ring, 4);
+    list->setGraphicsDescriptorSet(sampler_set.get(), 1);
+    if (RenderDescriptorSet* ring = RingSet()) list->setGraphicsDescriptorSet(ring, 2);
     const float w = data->DisplaySize.x, h = data->DisplaySize.y;
     list->setViewports(RenderViewport(0, 0, w, h));
     for (const ImDrawList* cl : data->CmdLists) {
@@ -2618,10 +2625,8 @@ struct Backend::Impl {
     list->setGraphicsPipelineLayout(layout.get());
     list->setPipeline(ResolvePipeline(t->format));
     list->setGraphicsDescriptorSet(texture_set.get(), 0);
-    list->setGraphicsDescriptorSet(texture_set.get(), 1);
-    list->setGraphicsDescriptorSet(texture_set.get(), 2);
-    list->setGraphicsDescriptorSet(sampler_set.get(), 3);
-    if (RenderDescriptorSet* ring = RingSet()) list->setGraphicsDescriptorSet(ring, 4);
+    list->setGraphicsDescriptorSet(sampler_set.get(), 1);
+    if (RenderDescriptorSet* ring = RingSet()) list->setGraphicsDescriptorSet(ring, 2);
     float scale = 1.0f;
     int32_t push[6] = {int32_t(scratch.descriptor), 0, 0, 0, 0, 3};
     std::memcpy(&push[4], &scale, 4);
@@ -3030,16 +3035,14 @@ struct Backend::Impl {
     texture_set = set.create(device);
     RenderPipelineLayoutBuilder lb;
     lb.begin(false, true);
-    lb.addDescriptorSet(set);
-    lb.addDescriptorSet(set);
-    lb.addDescriptorSet(set);
+    lb.addDescriptorSet(set);  // 0: texture heap
     set.begin();
     set.addSampler(0, kSamplerDescriptors);
     set.end();
     sampler_set = set.create(device);
-    lb.addDescriptorSet(set);
+    lb.addDescriptorSet(set);  // 1: sampler heap
     if (UseUboConstants()) {
-      // Set 4: the draw's constants as dynamic uniform buffers (tools/android/ubo_constants.py):
+      // Set 2: the draw's constants as dynamic uniform buffers (tools/android/ubo_constants.py):
       // VS ALU, PS ALU and shared constants, at the upload-ring offsets the push constants address.
       ubo_builder.begin();
       ubo_builder.addConstantBufferDynamic(0);
@@ -3048,7 +3051,7 @@ struct Backend::Impl {
       ubo_builder.end();
       lb.addDescriptorSet(ubo_builder);
     }
-    // Set 4, binding 0: the upload ring, read by the patched guest shaders instead of BDA.
+    // Set 2, binding 0: the upload ring, read by the patched guest shaders instead of BDA.
     use_ssbo = !UseUboConstants() && std::getenv("GTAV_NO_SSBO_SET") == nullptr;
     if (use_ssbo) {
       ring_texture = device->createTexture(
@@ -3064,7 +3067,7 @@ struct Backend::Impl {
     lb.addPushConstant(0, 4, 24, RenderShaderStageFlag::VERTEX | RenderShaderStageFlag::PIXEL);
     lb.end();
     layout = lb.create(device);
-    // Second layout: the same sets, but set 4 is the upload chunk as a storage buffer. Guest shaders
+    // Second layout: the same sets, but set 2 is the upload chunk as a storage buffer. Guest shaders
     // rebuilt by tools/g350 with the ring as an SSBO (`.ssbo` marker) read exactly the bytes the CPU
     // wrote, with no image copy and no frame of staleness.
     if (std::getenv("GTAV_RING_SSBO") != nullptr) {
@@ -3080,17 +3083,15 @@ struct Backend::Impl {
       rset.end();
       RenderPipelineLayoutBuilder sb;
       sb.begin(false, true);
-      sb.addDescriptorSet(tset);
-      sb.addDescriptorSet(tset);
-      sb.addDescriptorSet(tset);
-      sb.addDescriptorSet(sset);
-      sb.addDescriptorSet(rset);
+      sb.addDescriptorSet(tset);   // 0
+      sb.addDescriptorSet(sset);   // 1
+      sb.addDescriptorSet(rset);   // 2
       sb.addPushConstant(0, 4, 24, RenderShaderStageFlag::VERTEX | RenderShaderStageFlag::PIXEL);
       sb.end();
       layout_ssbo = sb.create(device);
       REXLOG_INFO("[native] set 4 SSBO layout: {}", layout_ssbo != nullptr);
 
-      // Third layout: set 4 as a *texel buffer* (R32_UINT, Dim=Buffer) — the form Mali's compiler
+      // Third layout: set 2 as a *texel buffer* (R32_UINT, Dim=Buffer) — the form Mali's compiler
       // accepts for direct ring reads where it rejects storage buffers.
       RenderDescriptorSetBuilder tset2, sset2, rset2;
       tset2.begin();
@@ -3104,11 +3105,9 @@ struct Backend::Impl {
       rset2.end();
       RenderPipelineLayoutBuilder tb;
       tb.begin(false, true);
-      tb.addDescriptorSet(tset2);
-      tb.addDescriptorSet(tset2);
-      tb.addDescriptorSet(tset2);
-      tb.addDescriptorSet(sset2);
-      tb.addDescriptorSet(rset2);
+      tb.addDescriptorSet(tset2);  // 0
+      tb.addDescriptorSet(sset2);  // 1
+      tb.addDescriptorSet(rset2);  // 2
       tb.addPushConstant(0, 4, 24, RenderShaderStageFlag::VERTEX | RenderShaderStageFlag::PIXEL);
       tb.end();
       layout_texel = tb.create(device);
@@ -4178,10 +4177,8 @@ struct Backend::Impl {
     if (!ds.sets) {
       list->setGraphicsPipelineLayout(layout.get());
       list->setGraphicsDescriptorSet(texture_set.get(), 0);
-      list->setGraphicsDescriptorSet(texture_set.get(), 1);
-      list->setGraphicsDescriptorSet(texture_set.get(), 2);
-      list->setGraphicsDescriptorSet(sampler_set.get(), 3);
-    if (RenderDescriptorSet* ring = RingSet()) list->setGraphicsDescriptorSet(ring, 4);
+      list->setGraphicsDescriptorSet(sampler_set.get(), 1);
+    if (RenderDescriptorSet* ring = RingSet()) list->setGraphicsDescriptorSet(ring, 2);
       ds.sets = true;
     }
     list->setPipeline(pipeline.get());
@@ -4487,8 +4484,21 @@ struct Backend::Impl {
     }
     uint32_t mask = colorless ? 0 : regs::Read(r, regs::RB_COLOR_MASK);  // borrowed attachments
     desc.renderTargetCount = count;
+    // Diagnostic: GTAV_FORCE_RT_FMT=<plume format> overrides the colour attachment format of every
+    // pipeline (used to separate a driver crash caused by a float16/10-bit target from the shader).
+    static const int32_t force_rt_fmt = [] {
+      const char* e = std::getenv("GTAV_FORCE_RT_FMT");
+      return e ? int32_t(std::strtol(e, nullptr, 0)) : -1;
+    }();
+    if (force_rt_fmt >= 0 && count) {
+      desc.renderTargetFormat[0] = RenderFormat(force_rt_fmt);
+      static uint32_t logged = 0;
+      if (logged++ < 4)
+        REXLOG_INFO("[native] FORCE_RT_FMT: pipeline colour target {} -> {}", uint32_t(color[0]->format),
+                    force_rt_fmt);
+    }
     for (uint32_t i = 0; i < count; i++) {
-      desc.renderTargetFormat[i] = color[i]->format;
+      desc.renderTargetFormat[i] = force_rt_fmt >= 0 && i == 0 ? RenderFormat(force_rt_fmt) : color[i]->format;
       uint32_t b = i == 0 ? regs::Read(r, regs::RB_BLENDCONTROL0) : regs::Read(r, regs::RB_BLENDCONTROL1 + i - 1);
       auto& bd = desc.renderTargetBlend[i];
       bd.srcBlend = Blend(b & 0x1F);
@@ -4593,6 +4603,8 @@ struct Backend::Impl {
       job->slots = std::move(slots);
       job->spec = sc;
       job->desc = desc;
+      job->vs_hash = vs_hash;
+      job->ps_hash = ps_hash;
       job->desc.inputElements = job->elements.data();
       job->desc.inputSlots = job->slots.data();
       job->desc.specConstantsCount = SpecConstants(spec, job->specs);
@@ -6043,10 +6055,8 @@ struct Backend::Impl {
     if (!ds.sets) {
       list->setGraphicsPipelineLayout(layout.get());
       list->setGraphicsDescriptorSet(texture_set.get(), 0);
-      list->setGraphicsDescriptorSet(texture_set.get(), 1);
-      list->setGraphicsDescriptorSet(texture_set.get(), 2);
-      list->setGraphicsDescriptorSet(sampler_set.get(), 3);
-      if (ssbo_bound) list->setGraphicsDescriptorSet(ssbo_bound, 4);
+      list->setGraphicsDescriptorSet(sampler_set.get(), 1);
+      if (ssbo_bound) list->setGraphicsDescriptorSet(ssbo_bound, 2);
       ds.sets = true;
     }
     if (ds.pipeline != pipeline) {
@@ -6058,10 +6068,8 @@ struct Backend::Impl {
       // This pipeline's layout declares set 4 as a texel buffer / SSBO, not the default ring image:
       // descriptor sets bound under the other layout are incompatible, so bind them again here.
       list->setGraphicsDescriptorSet(texture_set.get(), 0);
-      list->setGraphicsDescriptorSet(texture_set.get(), 1);
-      list->setGraphicsDescriptorSet(texture_set.get(), 2);
-      list->setGraphicsDescriptorSet(sampler_set.get(), 3);
-      if (ssbo_bound) list->setGraphicsDescriptorSet(ssbo_bound, 4);
+      list->setGraphicsDescriptorSet(sampler_set.get(), 1);
+      if (ssbo_bound) list->setGraphicsDescriptorSet(ssbo_bound, 2);
     }
     if (depth) {
       float bias[2];
@@ -6556,10 +6564,8 @@ struct Backend::Impl {
     list->setGraphicsPipelineLayout(layout.get());
     list->setPipeline(depth_pack_pipeline.get());
     list->setGraphicsDescriptorSet(texture_set.get(), 0);
-    list->setGraphicsDescriptorSet(texture_set.get(), 1);
-    list->setGraphicsDescriptorSet(texture_set.get(), 2);
-    list->setGraphicsDescriptorSet(sampler_set.get(), 3);
-    if (RenderDescriptorSet* ring = RingSet()) list->setGraphicsDescriptorSet(ring, 4);
+    list->setGraphicsDescriptorSet(sampler_set.get(), 1);
+    if (RenderDescriptorSet* ring = RingSet()) list->setGraphicsDescriptorSet(ring, 2);
     float one = 1.0f;
     int32_t push[6] = {int32_t(src->descriptor), int32_t(src->stencil_descriptor), sx1 - spx, sy1 - spy, 0,
                        (words[1] & 0x3F) == 23 ? 1 : 0};
@@ -7467,10 +7473,8 @@ struct Backend::Impl {
       list->setGraphicsPipelineLayout(layout.get());
       list->setPipeline(resolve_pipeline);
       list->setGraphicsDescriptorSet(texture_set.get(), 0);
-      list->setGraphicsDescriptorSet(texture_set.get(), 1);
-      list->setGraphicsDescriptorSet(texture_set.get(), 2);
-      list->setGraphicsDescriptorSet(sampler_set.get(), 3);
-    if (RenderDescriptorSet* ring = RingSet()) list->setGraphicsDescriptorSet(ring, 4);
+      list->setGraphicsDescriptorSet(sampler_set.get(), 1);
+    if (RenderDescriptorSet* ring = RingSet()) list->setGraphicsDescriptorSet(ring, 2);
       float scale = (IsFixed16(src->format) ? 32.0f : 1.0f) / (IsFixed16(dst_format) ? 32.0f : 1.0f);
       // Not applied: D3DRESOLVE_EXPONENTBIAS (flags bits 26-31, e.g. 0xEC000000 = -5). GTA V sets -5
       // exactly on its 16_16 resolves, the same /32 the fixed-16 rule above already applies;
