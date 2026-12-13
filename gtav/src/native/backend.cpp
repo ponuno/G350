@@ -5004,7 +5004,8 @@ struct Backend::Impl {
     rect_src.resize(size_t(rects) * 3);
     if (!rects) return false;
     const uint32_t snap_first = d.snap_vertices && !indirect_fetch_shaders.count(d.vs_hash) ? d.snap_first : 0;
-    const uint32_t first_index = d.snap_index_size ? 0 : d.start;
+    // Inline/snapshot index data starts at 0 in its own buffer; d.start is a guest index-buffer offset.
+    const uint32_t first_index = (d.snap_index_size || d.inline_index_size) ? 0 : d.start;
     const uint8_t* index_data = d.inline_index_size ? f.At(d.inline_indices)
                                 : d.snap_index_size ? f.At(d.snap_index)
                                 : d.index_address   ? REX_KERNEL_MEMORY()->TranslatePhysical(d.index_address)
@@ -6193,7 +6194,8 @@ struct Backend::Impl {
     // index data is the draw's own slice, so both are rebased.
     // (Vertex shaders that fetch by a computed index read the guest streams directly: not rebased.)
     const uint32_t snap_first = d.snap_vertices && !indirect_fetch_shaders.count(d.vs_hash) ? d.snap_first : 0;
-    const uint32_t first_index = d.snap_index_size ? 0 : d.start;
+    // Inline/snapshot index data starts at 0 in its own buffer; d.start is a guest index-buffer offset.
+    const uint32_t first_index = (d.snap_index_size || d.inline_index_size) ? 0 : d.start;
     // Index data: a guest index buffer, or BeginIndexedVertices indices copied into the arena.
     bool inline_indices = d.inline_index_size != 0 || d.snap_index_size != 0;
     const uint8_t* index_data = d.inline_index_size ? f.At(d.inline_indices)
@@ -6264,12 +6266,12 @@ struct Backend::Impl {
       }
       std::string detail = fmt::format(
           "push {:#x}/{:#x}/{:#x} addr {} target {:08X} {}x{} scale {:.3f} depth {}x{} vp {:.1f},{:.1f} "
-          "{:.1f}x{:.1f} sc {}x{} count {} prim {} {} ib {:08X}/{} streams{}",
+          "{:.1f}x{:.1f} sc {}x{} count {} prim {} {} ib {:08X}/{} first {} ilv {} streams{}",
           push[0], push[1], push[2], addr, d.render_targets[0], count ? color[0]->width : 0,
           count ? color[0]->height : 0, count ? color[0]->scale : 1.0f, depth ? depth->width : 0,
           depth ? depth->height : 0, vp.x, vp.y, vp.width, vp.height, scissor.right - scissor.left,
           scissor.bottom - scissor.top, draw_count, d.primitive, d.indexed ? "idx" : "arr", d.index_address,
-          d.index_size, streams);
+          d.index_size, first_index, d.inline_index_size, streams);
       std::lock_guard lock(g_last_draw_mutex);
       g_last_draw_detail = std::move(detail);
     }
