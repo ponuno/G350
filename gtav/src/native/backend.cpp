@@ -425,6 +425,7 @@ bool g_last_draws_on = std::getenv("GTAV_LASTDRAWS") != nullptr;
 // Always-updated one-line description of the last issued draw: logged when the GPU is lost, so the
 // failing draw is known without a per-draw flush (which the flush path cannot support).
 std::string g_last_draw_info;
+std::string g_last_draw_detail;  // optional (GTAV_KMSG_FAULT_WATCH): push/target/streams of that draw
 std::mutex g_last_draw_mutex;
 
 // GTAV_KMSG_FAULT_WATCH=1: read /dev/kmsg for panfrost job faults and log the last issued draw,
@@ -451,12 +452,14 @@ void StartKmsgFaultWatcher() {
       if (std::strstr(buf, "TILE_RANGE_FAULT") || std::strstr(buf, "IMPRECISE_FAULT") ||
           std::strstr(buf, "DATA_INVALID_FAULT")) {
         std::string last;
+        std::string detail;
         {
           std::lock_guard lock(g_last_draw_mutex);
           last = g_last_draw_info;
+          detail = g_last_draw_detail;
         }
         if (char* nl = std::strchr(buf, '\n')) *nl = 0;
-        REXLOG_WARN("[native] kmsg GPU fault: {} | last draw: {}", buf, last);
+        REXLOG_WARN("[native] kmsg GPU fault: {} | last draw: {} | {}", buf, last, detail);
       }
     }
   }).detach();
@@ -493,7 +496,7 @@ constexpr uint32_t kNull2D = 0, kNull3D = 1, kNullCube = 2, kOverflow = 3, kFirs
 // The G350 has 1 GB of RAM in total, so it takes the phone's smaller chunk as well: three 64 MB
 // chunks plus the 64 MB ring image were most of the GPU memory budget before any texture.
 #if defined(__APPLE__) && TARGET_OS_IPHONE
-constexpr uint64_t kUploadChunk = 32ull << 20;
+constexpr uint64_t kUploadChunk = 8ull << 20;
 #else
 // The G350 has 1 GB of RAM in total and the scene's loading hits that wall (the kernel fails
 // squashfs reads with ENOMEM at ~frame 3000). Two frames in flight of 8 MB chunks; a texture
@@ -6249,6 +6252,26 @@ struct Backend::Impl {
           }
         }
       }
+    }
+    if (std::getenv("GTAV_KMSG_FAULT_WATCH") != nullptr) {
+      // Detail for the fault watcher: the ring offsets the shader will read, the target/scale and
+      // the vertex-stream bounds, so an out-of-range read or a scaled-target mismatch is visible.
+      std::string streams;
+      for (uint32_t i = 0; i < slot_count; i++) {
+        const uint64_t bsz = views[i].buffer.ref ? views[i].buffer.ref->getSize() : 0;
+        streams += fmt::format(" s{}:str{}:off{}:{}/{}B", slots[i].index, slots[i].stride, views[i].buffer.offset,
+                               views[i].size, bsz);
+      }
+      std::string detail = fmt::format(
+          "push {:#x}/{:#x}/{:#x} addr {} target {:08X} {}x{} scale {:.3f} depth {}x{} vp {:.1f},{:.1f} "
+          "{:.1f}x{:.1f} sc {}x{} count {} prim {} {} ib {:08X}/{} streams{}",
+          push[0], push[1], push[2], addr, d.render_targets[0], count ? color[0]->width : 0,
+          count ? color[0]->height : 0, count ? color[0]->scale : 1.0f, depth ? depth->width : 0,
+          depth ? depth->height : 0, vp.x, vp.y, vp.width, vp.height, scissor.right - scissor.left,
+          scissor.bottom - scissor.top, draw_count, d.primitive, d.indexed ? "idx" : "arr", d.index_address,
+          d.index_size, streams);
+      std::lock_guard lock(g_last_draw_mutex);
+      g_last_draw_detail = std::move(detail);
     }
     if (rect_cpu) {
       draws_this_frame++;
