@@ -7471,6 +7471,14 @@ struct Backend::Impl {
       list->setViewports(RenderViewport(float(spx), float(spy), float(sx2 - sx1), float(sy2 - sy1)));
       list->setScissors(RenderRect(spx, spy, spx + sx2 - sx1, spy + sy2 - sy1));
       list->setGraphicsPipelineLayout(layout.get());
+      // GTAV_RESOLVE_USE_BLIT=1: use the proven present-blit pipeline instead of PSResolve. On PanVK
+      // v7 the PSResolve draw raises TILE_RANGE_FAULT on the panfrost tiler (~1 in 5 full-frame
+      // front resolves) while the identical fullscreen blit of a shot does not.
+      static const bool resolve_use_blit = std::getenv("GTAV_RESOLVE_USE_BLIT") != nullptr;
+      if (resolve_use_blit && !depth_resolve && src_descriptor && s == 1.0f && whole) {
+        BlitTo(list, src_descriptor, dst_format);
+        rtrace("shader-blit-draw");
+      } else {
       list->setPipeline(resolve_pipeline);
       list->setGraphicsDescriptorSet(texture_set.get(), 0);
       list->setGraphicsDescriptorSet(sampler_set.get(), 1);
@@ -7502,6 +7510,7 @@ struct Backend::Impl {
         }
         flush_list(list);
         InvalidateDrawState();  // the flush ended and restarted the list: all bindings are gone
+      }
       }
     } else if (src->msaa) {
       rtrace("msaa-hw");
