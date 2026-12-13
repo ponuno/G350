@@ -4175,6 +4175,7 @@ namespace plume {
             fprintf(stderr, "Unable to find a device with the required features.\n");
             return;
         }
+        fprintf(stderr, "[plume] physical device: %s\n", description.name.c_str());
 
         // Check for extensions.
         uint32_t extensionCount;
@@ -4292,7 +4293,16 @@ namespace plume {
         VkPhysicalDeviceFeatures2 deviceFeatures = {};
         deviceFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
         deviceFeatures.pNext = featuresChain;
+        // PLUME_NO_FEATURE_CHAIN=1: query/enable only the base features. Experimental drivers
+        // (PanVK on Bifrost v7) crash inside the chained structs while enumerating features.
+        static const bool no_feature_chain = std::getenv("PLUME_NO_FEATURE_CHAIN") != nullptr;
+        if (no_feature_chain) {
+            featuresChain = nullptr;
+            deviceFeatures.pNext = nullptr;
+            fprintf(stderr, "[plume] feature chain disabled by PLUME_NO_FEATURE_CHAIN\n");
+        }
         vkGetPhysicalDeviceFeatures2(physicalDevice, &deviceFeatures);
+        fprintf(stderr, "[plume] features queried\n");
         occlusionQueryPrecise = deviceFeatures.features.occlusionQueryPrecise;
 
         // Check for properties.
@@ -4451,8 +4461,21 @@ namespace plume {
         createInfo.ppEnabledExtensionNames = enabledExtensions.data();
         createInfo.enabledExtensionCount = uint32_t(enabledExtensions.size());
         createInfo.pEnabledFeatures = &deviceFeatures.features;
+        // PLUME_MIN_DEVICE_FEATURES=1: enable only the base features the renderer needs. PanVK on
+        // Bifrost v7 reports features it cannot create a device with (experimental driver).
+        static VkPhysicalDeviceFeatures minimalFeatures = {};
+        static const bool min_features = std::getenv("PLUME_MIN_DEVICE_FEATURES") != nullptr;
+        if (min_features) {
+            minimalFeatures.independentBlend = VK_TRUE;
+            minimalFeatures.sampleRateShading = VK_TRUE;
+            minimalFeatures.depthClamp = VK_TRUE;
+            createInfo.pEnabledFeatures = &minimalFeatures;
+            fprintf(stderr, "[plume] minimal device features enabled\n");
+        }
 
         VkResult res = vkCreateDevice(physicalDevice, &createInfo, nullptr, &vk);
+        fprintf(stderr, "[plume] vkCreateDevice: %u extensions, chain %s -> 0x%X\n",
+                createInfo.enabledExtensionCount, createDeviceChain ? "yes" : "no", res);
         if (res != VK_SUCCESS) {
             fprintf(stderr, "vkCreateDevice failed with error code 0x%X.\n", res);
             return;
@@ -4463,19 +4486,37 @@ namespace plume {
                 vkGetDeviceQueue(vk, i, j, &queueFamilies[i].queues[j].vk);
             }
         }
+        fprintf(stderr, "[plume] device queues ok\n");
 
         {
             std::vector<uint8_t> seed = std::move(pipelineCacheSeed());
+            // PLUME_NO_PIPELINE_CACHE_SEED=1: do not feed a cache written by another driver (the
+            // PanVK path crashed right after vkCreateDevice, and this is the first call with foreign
+            // data after it).
+            static const bool no_seed = std::getenv("PLUME_NO_PIPELINE_CACHE_SEED") != nullptr;
+            if (no_seed) {
+                seed.clear();
+                fprintf(stderr, "[plume] pipeline cache seed skipped\n");
+            }
             VkPipelineCacheCreateInfo cacheInfo = {};
             cacheInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
             cacheInfo.initialDataSize = seed.size();
             cacheInfo.pInitialData = seed.empty() ? nullptr : seed.data();
-            if (vkCreatePipelineCache(vk, &cacheInfo, nullptr, &pipelineCache) != VK_SUCCESS) {
-                // Stale or foreign data: start empty.
-                cacheInfo.initialDataSize = 0;
-                cacheInfo.pInitialData = nullptr;
+            // PLUME_NO_PIPELINE_CACHE=1: never create a cache (VK_NULL_HANDLE is valid). PanVK on
+            // Bifrost v7 crashes inside vkCreatePipelineCache even with empty data.
+            static const bool no_cache = std::getenv("PLUME_NO_PIPELINE_CACHE") != nullptr;
+            if (no_cache) {
+                pipelineCache = VK_NULL_HANDLE;
+                fprintf(stderr, "[plume] pipeline cache disabled\n");
+            } else {
+                fprintf(stderr, "[plume] vkCreatePipelineCache: seed %zu bytes\n", seed.size());
                 if (vkCreatePipelineCache(vk, &cacheInfo, nullptr, &pipelineCache) != VK_SUCCESS) {
-                    pipelineCache = VK_NULL_HANDLE;
+                    // Stale or foreign data: start empty.
+                    cacheInfo.initialDataSize = 0;
+                    cacheInfo.pInitialData = nullptr;
+                    if (vkCreatePipelineCache(vk, &cacheInfo, nullptr, &pipelineCache) != VK_SUCCESS) {
+                        pipelineCache = VK_NULL_HANDLE;
+                    }
                 }
             }
         }
@@ -4507,7 +4548,12 @@ namespace plume {
         allocatorInfo.device = vk;
         allocatorInfo.pVulkanFunctions = &vmaFunctions;
         allocatorInfo.instance = renderInterface->instance;
-        allocatorInfo.vulkanApiVersion = renderInterface->appInfo.apiVersion;
+        // VMA must use the API version the *device* supports, not the instance's: on PanVK (Vulkan
+        // 1.0) asking VMA for 1.2 makes it call promoted entry points the ICD does not provide, and
+        // the call lands on a null pointer (a crash with no stack frames).
+        allocatorInfo.vulkanApiVersion = std::min(renderInterface->appInfo.apiVersion, physicalDeviceProperties.apiVersion);
+        fprintf(stderr, "[plume] vma apiVersion: instance 0x%X device 0x%X -> 0x%X\n",
+                renderInterface->appInfo.apiVersion, physicalDeviceProperties.apiVersion, allocatorInfo.vulkanApiVersion);
 #if defined(__APPLE__) && TARGET_OS_IPHONE
         // 256 MB default blocks: each becomes a 256 MB MTLBuffer under MoltenVK (the phone's Metal
         // memory grew in 256 MB steps); smaller blocks leave less unused memory behind.
@@ -4515,6 +4561,7 @@ namespace plume {
 #endif
 
         res = vmaCreateAllocator(&allocatorInfo, &allocator);
+        fprintf(stderr, "[plume] vmaCreateAllocator -> 0x%X\n", res);
         if (res != VK_SUCCESS) {
             fprintf(stderr, "vmaCreateAllocator failed with error code 0x%X.\n", res);
             release();
@@ -4575,8 +4622,12 @@ namespace plume {
         // Fill Vulkan-only capabilities.
         loadStoreOpNoneSupported = supportedOptionalExtensions.find(VK_EXT_LOAD_STORE_OP_NONE_EXTENSION_NAME) != supportedOptionalExtensions.end();
 
+        fprintf(stderr, "[plume] device constructed: maxTex %u, bda %d, nullDesc %d\n",
+                capabilities.maxTextureSize, int(bufferDeviceAddressSupported), int(nullDescriptorSupported));
         if (!nullDescriptorSupported) {
+            fprintf(stderr, "[plume] creating null buffer\n");
             nullBuffer = createBuffer(RenderBufferDesc::DefaultBuffer(16, RenderBufferFlag::VERTEX));
+            fprintf(stderr, "[plume] null buffer %s\n", nullBuffer ? "ok" : "failed");
         }
     }
 
