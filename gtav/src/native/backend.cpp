@@ -2628,8 +2628,16 @@ struct Backend::Impl {
     list->setGraphicsDescriptorSet(sampler_set.get(), 1);
     if (RenderDescriptorSet* ring = RingSet()) list->setGraphicsDescriptorSet(ring, 2);
     float scale = 1.0f;
-    int32_t push[6] = {int32_t(scratch.descriptor), 0, 0, 0, 0, 3};
+    int32_t push[10] = {int32_t(scratch.descriptor), 0, 0, 0, 0, 3, 0, 0, 0, 0};
     std::memcpy(&push[4], &scale, 4);
+    {
+      // The alias reads a 2x-sized source into a w x h target (mode 3: source texel = pixel/2).
+      const float zero = 0.0f, sw = float(w), sh = float(h);
+      std::memcpy(&push[6], &zero, 4);
+      std::memcpy(&push[7], &zero, 4);
+      std::memcpy(&push[8], &sw, 4);
+      std::memcpy(&push[9], &sh, 4);
+    }
     list->setGraphicsPushConstants(0, push, 0, sizeof(push));
     list->drawInstanced(3, 1, 0, 0);
     t->written = ++target_serial;
@@ -3064,7 +3072,7 @@ struct Backend::Impl {
       set.end();
       lb.addDescriptorSet(set);
     }
-    lb.addPushConstant(0, 4, 24, RenderShaderStageFlag::VERTEX | RenderShaderStageFlag::PIXEL);
+    lb.addPushConstant(0, 4, 40, RenderShaderStageFlag::VERTEX | RenderShaderStageFlag::PIXEL);
     lb.end();
     layout = lb.create(device);
     // Second layout: the same sets, but set 2 is the upload chunk as a storage buffer. Guest shaders
@@ -3086,7 +3094,7 @@ struct Backend::Impl {
       sb.addDescriptorSet(tset);   // 0
       sb.addDescriptorSet(sset);   // 1
       sb.addDescriptorSet(rset);   // 2
-      sb.addPushConstant(0, 4, 24, RenderShaderStageFlag::VERTEX | RenderShaderStageFlag::PIXEL);
+      sb.addPushConstant(0, 4, 40, RenderShaderStageFlag::VERTEX | RenderShaderStageFlag::PIXEL);
       sb.end();
       layout_ssbo = sb.create(device);
       REXLOG_INFO("[native] set 4 SSBO layout: {}", layout_ssbo != nullptr);
@@ -3108,7 +3116,7 @@ struct Backend::Impl {
       tb.addDescriptorSet(tset2);  // 0
       tb.addDescriptorSet(sset2);  // 1
       tb.addDescriptorSet(rset2);  // 2
-      tb.addPushConstant(0, 4, 24, RenderShaderStageFlag::VERTEX | RenderShaderStageFlag::PIXEL);
+      tb.addPushConstant(0, 4, 40, RenderShaderStageFlag::VERTEX | RenderShaderStageFlag::PIXEL);
       tb.end();
       layout_texel = tb.create(device);
       REXLOG_INFO("[native] set 4 texel layout: {}", layout_texel != nullptr);
@@ -7492,8 +7500,17 @@ struct Backend::Impl {
       static const bool float24_round = !std::getenv("GTAV_NATIVE_DEPTH_FLOAT24") ||
                                         std::string(std::getenv("GTAV_NATIVE_DEPTH_FLOAT24")) != "0";
       int32_t mode = depth_resolve ? (float24_round && regs::Depth(r).float24 ? 2 : 0) : (encode_7e3 ? 1 : 0);
-      int32_t push[6] = {int32_t(src_descriptor), 0, sx1 - spx, sy1 - spy, 0, mode};
+      int32_t push[10] = {int32_t(src_descriptor), 0, sx1 - spx, sy1 - spy, 0, mode, 0, 0, 0, 0};
       std::memcpy(&push[4], &scale, 4);
+      // Viewport origin/size for the pixel-coordinate varying (VSMain); SourceMinusDest still maps
+      // the destination pixel to the source texel.
+      {
+        const float u0 = float(spx), v0 = float(spy), du = float(sx2 - sx1), dv = float(sy2 - sy1);
+        std::memcpy(&push[6], &u0, 4);
+        std::memcpy(&push[7], &v0, 4);
+        std::memcpy(&push[8], &du, 4);
+        std::memcpy(&push[9], &dv, 4);
+      }
       list->setGraphicsPushConstants(0, push, 0, sizeof(push));
       rtrace("shader-pre-draw");
       list->drawInstanced(3, 1, 0, 0);
