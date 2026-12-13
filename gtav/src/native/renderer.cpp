@@ -1393,8 +1393,9 @@ class Renderer {
     static std::atomic<bool> control_files_pending{false};
     static const bool control_poller = [] {
       std::thread([] {
-        const std::filesystem::path paths[] = {LogPath("dump_request"), LogPath("menu_toggle"),
-                                               LogPath("menu_set"), LogPath("diag_mode")};
+        const std::filesystem::path paths[] = {LogPath("dump_request"), LogPath("shot_request"),
+                                               LogPath("menu_toggle"), LogPath("menu_set"),
+                                               LogPath("diag_mode")};
         for (;;) {
           std::error_code ec;
           for (const auto& p : paths)
@@ -1411,6 +1412,12 @@ class Renderer {
       if (std::filesystem::exists(request, ec)) {
         std::filesystem::remove(request, ec);
         key_dump_ = true;
+      }
+      // logs/shot_request (any content): one front-buffer shot on the next frame (F10 without focus).
+      auto shot_request = std::filesystem::path(LogPath("shot_request"));
+      if (std::filesystem::exists(shot_request, ec)) {
+        std::filesystem::remove(shot_request, ec);
+        key_shot_ = true;
       }
       // logs/menu_toggle (any content): same as Esc, for testing the menu without a keyboard.
       auto toggle = std::filesystem::path(LogPath("menu_toggle"));
