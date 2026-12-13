@@ -52,6 +52,10 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -421,6 +425,43 @@ bool g_last_draws_on = std::getenv("GTAV_LASTDRAWS") != nullptr;
 // Always-updated one-line description of the last issued draw: logged when the GPU is lost, so the
 // failing draw is known without a per-draw flush (which the flush path cannot support).
 std::string g_last_draw_info;
+std::mutex g_last_draw_mutex;
+
+// GTAV_KMSG_FAULT_WATCH=1: read /dev/kmsg for panfrost job faults and log the last issued draw,
+// so the offending guest draw is identified without per-draw flushes (which stall the renderer).
+void StartKmsgFaultWatcher() {
+#if !defined(_WIN32)
+  static bool started = false;
+  if (started || !std::getenv("GTAV_KMSG_FAULT_WATCH")) return;
+  started = true;
+  std::thread([] {
+    int fd = open("/dev/kmsg", O_RDONLY | O_NONBLOCK);
+    if (fd < 0) {
+      REXLOG_WARN("[native] kmsg fault watch: open /dev/kmsg failed");
+      return;
+    }
+    char buf[4096];
+    for (;;) {
+      ssize_t n = read(fd, buf, sizeof(buf) - 1);
+      if (n <= 0) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        continue;
+      }
+      buf[n] = 0;
+      if (std::strstr(buf, "TILE_RANGE_FAULT") || std::strstr(buf, "IMPRECISE_FAULT") ||
+          std::strstr(buf, "DATA_INVALID_FAULT")) {
+        std::string last;
+        {
+          std::lock_guard lock(g_last_draw_mutex);
+          last = g_last_draw_info;
+        }
+        if (char* nl = std::strchr(buf, '\n')) *nl = 0;
+        REXLOG_WARN("[native] kmsg GPU fault: {} | last draw: {}", buf, last);
+      }
+    }
+  }).detach();
+#endif
+}
 
 REXCVAR_DEFINE_INT32(gtav_native_diag_all, 0, "GTAV",
                      "Diagnostic: apply this F11 mode to every draw (3 = flat pixel shader; for GPU-cost A/B)");
@@ -3370,6 +3411,7 @@ struct Backend::Impl {
       if (!depth_copy_pipeline)
         REXLOG_WARN("[native] depth copy pipeline unavailable on this device; depth copies will be skipped");
     }
+    StartKmsgFaultWatcher();
     return blit_vs && blit_ps && (rectlist_gs || !rect_gs);
   }
 
@@ -5273,9 +5315,12 @@ struct Backend::Impl {
                                          d.render_targets[0]));
       if (g_last_draws.size() > 256) g_last_draws.erase(g_last_draws.begin(), g_last_draws.begin() + 64);
     }
-    g_last_draw_info = fmt::format("frame {} vs {:016X} ps {:016X} mode {} addr {} count {} prim {} target {:08X}",
-                                   f.index, d.vs_hash, d.ps_hash, ring_mode, addr, d.count, d.primitive,
-                                   d.render_targets[0]);
+    {
+      std::lock_guard lock(g_last_draw_mutex);
+      g_last_draw_info = fmt::format("frame {} vs {:016X} ps {:016X} mode {} addr {} count {} prim {} target {:08X}",
+                                     f.index, d.vs_hash, d.ps_hash, ring_mode, addr, d.count, d.primitive,
+                                     d.render_targets[0]);
+    }
     static const bool skip_dbg = std::getenv("GTAV_SKIPDBG") != nullptr;
     static uint32_t skip_dbg_n = 0;
     auto skip_draw = [&](const char* why) {
