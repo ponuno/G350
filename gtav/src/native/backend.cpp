@@ -88,6 +88,24 @@ static bool UseUboConstants() {
   return on;
 }
 
+// A module that reads the builtin FragCoord system value. PanVK v7's tiler path for FragCoord
+// raises TILE_RANGE_FAULT (the same defect seen with SV_Position in the native resolve shaders),
+// so guest pixel shaders using it can be skipped as a diagnostic/workaround.
+static bool SpirvUsesFragCoord(const uint8_t* data, size_t size) {
+  if (!data || size < 20) return false;
+  const uint32_t* w = reinterpret_cast<const uint32_t*>(data);
+  const size_t n = size / 4;
+  if (w[0] != 0x07230203) return false;
+  size_t i = 5;
+  while (i < n) {
+    const uint32_t op = w[i] & 0xFFFF, count = w[i] >> 16;
+    if (count == 0) break;
+    if (op == 71 && count >= 4 && w[i + 2] == 11 && w[i + 3] == 15) return true;  // BuiltIn FragCoord
+    i += count;
+  }
+  return false;
+}
+
 // What the module declares at set 2 (kRingSetIndex) binding 0: 0 none, 1 storage buffer (SSBO), 2 2D
 // storage image, 3 texel buffer (Dim=Buffer image, sampled). The census shaders mostly use one of these.
 static int SpirvSet4Kind(const uint8_t* data, size_t size) {
@@ -496,12 +514,12 @@ constexpr uint32_t kNull2D = 0, kNull3D = 1, kNullCube = 2, kOverflow = 3, kFirs
 // The G350 has 1 GB of RAM in total, so it takes the phone's smaller chunk as well: three 64 MB
 // chunks plus the 64 MB ring image were most of the GPU memory budget before any texture.
 #if defined(__APPLE__) && TARGET_OS_IPHONE
-constexpr uint64_t kUploadChunk = 8ull << 20;
+constexpr uint64_t kUploadChunk = 32ull << 20;
 #else
 // The G350 has 1 GB of RAM in total and the scene's loading hits that wall (the kernel fails
 // squashfs reads with ENOMEM at ~frame 3000). Two frames in flight of 8 MB chunks; a texture
 // larger than a chunk is skipped by the guard in TextureDescriptor.
-constexpr uint64_t kUploadChunk = 8ull << 20;
+constexpr uint64_t kUploadChunk = 16ull << 20;
 #endif
 // Tallest render target: GTA V stacks its four 640x640 sun shadow cascades in one 640x2560 depth
 // surface, so 2048 rows lost the far cascade (distant scenery shadowed by garbage wedges).
@@ -1873,6 +1891,7 @@ struct Backend::Impl {
   std::unordered_set<uint64_t> ssbo_shaders;  // set 4 is the upload chunk as a storage buffer (`.ssbo`)
   std::unordered_map<uint64_t, int> set4_buffer_shaders;  // key -> SpirvSet4Kind of the module
   std::unordered_set<uint64_t> bda_shaders;  // key -> the module reads guest memory through BDA
+  std::unordered_set<uint64_t> fragcoord_shaders;  // pixel modules that read the builtin FragCoord
   std::map<const RenderBuffer*, std::unique_ptr<RenderDescriptorSet>> ring_buf_sets;
   RenderDescriptorSet* RingBufSet(const RenderBuffer* chunk) {
     if (!chunk) return nullptr;
@@ -2248,7 +2267,11 @@ struct Backend::Impl {
     return s == 1.0f ? r : RenderRect(Sc(r.left, s), Sc(r.top, s), Sc(r.right, s), Sc(r.bottom, s));
   }
   static RenderViewport ScaleViewport(const RenderViewport& v, float s) {
-    return s == 1.0f ? v : RenderViewport(v.x * s, v.y * s, v.width * s, v.height * s, v.minDepth, v.maxDepth);
+    // Whole-pixel viewports: at a 0.5 scale an odd guest height gives a .5 height (e.g. 67.5), and
+    // the panfrost v7 tiler raises TILE_RANGE_FAULT on fractional viewport extents.
+    if (s == 1.0f) return v;
+    auto r = [](float x) { return std::round(x); };
+    return RenderViewport(r(v.x * s), r(v.y * s), r(v.width * s), r(v.height * s), v.minDepth, v.maxDepth);
   }
 
   static constexpr uint64_t kZeroBytes = 16ull << 20;
@@ -3506,6 +3529,7 @@ struct Backend::Impl {
     if (shader && !data.empty()) {
       set4_buffer_shaders[key] = SpirvSet4Kind(data.data(), data.size());
       if (SpirvUsesPhysicalStorageBuffer(data.data(), data.size())) bda_shaders.insert(key);
+      if (pixel && SpirvUsesFragCoord(data.data(), data.size())) fragcoord_shaders.insert(key);
     }
     // vs_<hash>.indirect (written by the shader census): the shader fetches vertices by a computed
     // index and needs the raw streams (Draw fills its vfetchIndirect records).
@@ -5190,6 +5214,14 @@ struct Backend::Impl {
       return e ? uint32_t(std::strtoul(e, nullptr, 10)) : 0u;
     }();
     if (max_draws_per_frame && draws_this_frame >= max_draws_per_frame) return;
+    // GTAV_SKIP_FRAGCOORD_PS=1: drop draws whose pixel shader reads the builtin FragCoord (the
+    // PanVK v7 tiler path for it raises TILE_RANGE_FAULT).
+    static const bool skip_fragcoord_ps = std::getenv("GTAV_SKIP_FRAGCOORD_PS") != nullptr;
+    if (skip_fragcoord_ps && d.ps_hash && fragcoord_shaders.count(d.ps_hash ^ (1ull << 63))) return;
+    // GTAV_SKIP_STRIP30=1: drop the small 30-vertex strips into the 0x4005A2E0 surface (the shape
+    // that faults the panfrost tiler/memory path) while keeping the rest of the scene.
+    static const bool skip_strip30 = std::getenv("GTAV_SKIP_STRIP30") != nullptr;
+    if (skip_strip30 && d.primitive == 4 && d.count <= 32 && d.render_targets[0] == 0x4005A2E0u) return;
     if (skip_frames.second && f.index >= skip_frames.first && f.index <= skip_frames.second) {
       skipped_draws_once = true;
       static uint32_t skip_window_logged = 0;
@@ -6193,6 +6225,13 @@ struct Backend::Impl {
       ds.viewports = nvp;
       ds.vp = vp;
       ds.scissor = scissor;
+    }
+    // GTAV_SKIP_RADAR=1: the small bottom-left viewport (the minimap) faults the panfrost tiler /
+    // memory path on this driver; drop it to get a stable frame.
+    static const bool skip_radar = std::getenv("GTAV_SKIP_RADAR") != nullptr;
+    if (skip_radar && d.render_targets[0] == 0x4005A2E0u && vp.width < 110.0f && vp.height < 110.0f) {
+      skip_draw("radar");
+      return;
     }
     // Vertex slots are bound by index; the dummy stream sits at slot 15.
     for (uint32_t i = 0; i < slot_count; i++) {
