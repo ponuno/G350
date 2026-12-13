@@ -1,0 +1,219 @@
+diff --git a/include/rex/input/input_system.h b/include/rex/input/input_system.h
+index 1cb3faa5..efc21cc6 100644
+--- a/include/rex/input/input_system.h
++++ b/include/rex/input/input_system.h
+@@ -11,6 +11,7 @@
+  */
+ 
+ #include <memory>
++#include <mutex>
+ #include <vector>
+ 
+ #include <rex/input/device_assignment.h>
+@@ -65,6 +66,11 @@ class InputSystem : public system::IInputSystem {
+   // does not renumber pad two.
+   std::vector<DeviceInfo> devices_;
+   std::vector<InputDriver*> device_owners_;
++  // Byte 0 of --input_script: the previous scripted button mask, so GetKeystroke can synthesise
++  // the button transitions the guest polls for "press any button" screens.
++  uint16_t script_prev_buttons_ = 0;
++  // Serializes the public X* entry points (several guest threads poll input at once).
++  std::recursive_mutex mutex_;
+ };
+ 
+ /// Create a default InputSystem with SDL + NOP drivers.
+diff --git a/src/input/input_system.cpp b/src/input/input_system.cpp
+index 813bb1c9..c9f41ade 100644
+--- a/src/input/input_system.cpp
++++ b/src/input/input_system.cpp
+@@ -10,7 +10,12 @@
+  */
+ 
+ #include <algorithm>
++#include <chrono>
++#include <cstdio>
++#include <filesystem>
++#include <mutex>
+ #include <cmath>
++#include <vector>
+ 
+ #include <rex/dbg.h>
+ #include <rex/input/device_assignment.h>
+@@ -28,10 +33,82 @@ REXCVAR_DEFINE_STRING(input_backend, "sdl", "Input", "Input backend: sdl, xinput
+     .allowed({"sdl", "xinput"});
+ 
+ REXCVAR_DEFINE_BOOL(guide_button, false, "Input", "Enable guide button pass-through");
++REXCVAR_DEFINE_STRING(input_script, "", "Input",
++                      "Scripted pad for unattended runs: once this file exists, user 0 plays its lines "
++                      "'start_s dur_s buttons_hex lt rt lx ly rx ry' in a loop instead of the real pads");
+ namespace rex::input {
+ 
+ namespace {
+ 
++// --input_script: lets an unattended (hidden) run play the game, e.g. to reproduce audio glitches
++// that only happen during gameplay. The clock starts when the file first appears, so a capture
++// script can write it once the world is loaded.
++class InputScript {
++ public:
++  static InputScript& Get() {
++    static InputScript script;
++    return script;
++  }
++  bool State(X_INPUT_STATE* out) {
++    const std::string& path = REXCVAR_GET(input_script);
++    if (path.empty()) return false;
++    const auto now = std::chrono::steady_clock::now();
++    if (steps_.empty()) {
++      if (now < next_check_) return false;
++      next_check_ = now + std::chrono::seconds(1);
++      if (!std::filesystem::exists(path)) return false;
++      Load(path);
++      if (steps_.empty()) return false;
++      start_ = now;
++      REXLOG_INFO("input script: {} steps, loop {:.1f} s", steps_.size(), length_);
++    }
++    const double t = std::fmod(std::chrono::duration<double>(now - start_).count(), length_);
++    X_INPUT_GAMEPAD pad = {};
++    for (const Step& s : steps_) {
++      if (t < s.start || t >= s.start + s.duration) continue;
++      pad.buttons = uint16_t(pad.buttons | s.buttons);
++      pad.left_trigger = std::max<uint8_t>(pad.left_trigger, s.lt);
++      pad.right_trigger = std::max<uint8_t>(pad.right_trigger, s.rt);
++      if (s.lx || s.ly) pad.thumb_lx = s.lx, pad.thumb_ly = s.ly;
++      if (s.rx || s.ry) pad.thumb_rx = s.rx, pad.thumb_ry = s.ry;
++    }
++    out->packet_number = ++packet_;
++    out->gamepad = pad;
++    return true;
++  }
++
++ private:
++  struct Step {
++    double start, duration;
++    uint16_t buttons;
++    uint8_t lt, rt;
++    int16_t lx, ly, rx, ry;
++  };
++  void Load(const std::string& path) {
++    FILE* f = std::fopen(path.c_str(), "r");
++    if (!f) return;
++    char line[256];
++    while (std::fgets(line, sizeof(line), f)) {
++      double start, duration;
++      unsigned buttons, lt, rt;
++      int lx, ly, rx, ry;
++      if (std::sscanf(line, "%lf %lf %x %u %u %d %d %d %d", &start, &duration, &buttons, &lt, &rt, &lx,
++                      &ly, &rx, &ry) != 9)
++        continue;
++      steps_.push_back({start, duration, uint16_t(buttons), uint8_t(std::min(lt, 255u)),
++                        uint8_t(std::min(rt, 255u)), int16_t(std::clamp(lx, -32768, 32767)),
++                        int16_t(std::clamp(ly, -32768, 32767)), int16_t(std::clamp(rx, -32768, 32767)),
++                        int16_t(std::clamp(ry, -32768, 32767))});
++      length_ = std::max(length_, start + duration);
++    }
++    std::fclose(f);
++  }
++  std::vector<Step> steps_;
++  double length_ = 0;
++  uint32_t packet_ = 0;
++  std::chrono::steady_clock::time_point start_, next_check_;
++};
++
+ // Synthetic devices are parked past every physical ordinal so they cannot push
+ // a real pad off guest user 0. SlotAssignment routes them by their synthetic
+ // flag and never reads this value.
+@@ -187,6 +264,7 @@ const DeviceInfo* InputSystem::DeviceInfoFor(DeviceId id) const {
+ X_RESULT InputSystem::GetCapabilities(uint32_t user_index, uint32_t flags,
+                                       X_INPUT_CAPABILITIES* out_caps) {
+   SCOPE_profile_cpu_f("hid");
++  std::lock_guard lock(mutex_);  // guest threads poll input concurrently; RefreshDevices rebuilds devices_
+   if (!out_caps || !assignment_) {
+     return X_ERROR_DEVICE_NOT_CONNECTED;
+   }
+@@ -195,6 +273,17 @@ X_RESULT InputSystem::GetCapabilities(uint32_t user_index, uint32_t flags,
+   std::vector<DeviceId> ids;
+   assignment_->DevicesForUser(user_index, ids);
+   if (ids.empty()) {
++    if (user_index == 0 && !REXCVAR_GET(input_script).empty()) {
++      // --input_script stands in for a standard pad when none is connected.
++      *out_caps = {};
++      out_caps->type = 0x01;      // XINPUT_DEVTYPE_GAMEPAD
++      out_caps->sub_type = 0x01;  // XINPUT_DEVSUBTYPE_GAMEPAD
++      out_caps->gamepad.buttons = 0xF3FF;
++      out_caps->gamepad.left_trigger = out_caps->gamepad.right_trigger = 0xFF;
++      out_caps->gamepad.thumb_lx = out_caps->gamepad.thumb_ly = int16_t(0xFFC0);
++      out_caps->gamepad.thumb_rx = out_caps->gamepad.thumb_ry = int16_t(0xFFC0);
++      return X_ERROR_SUCCESS;
++    }
+     return X_ERROR_DEVICE_NOT_CONNECTED;
+   }
+ 
+@@ -214,6 +303,14 @@ X_RESULT InputSystem::GetCapabilities(uint32_t user_index, uint32_t flags,
+ 
+ X_RESULT InputSystem::GetState(uint32_t user_index, X_INPUT_STATE* out_state) {
+   SCOPE_profile_cpu_f("hid");
++  std::lock_guard lock(mutex_);  // guest threads poll input concurrently; RefreshDevices rebuilds devices_
++  if (user_index == 0) {
++    X_INPUT_STATE scripted = {};
++    if (InputScript::Get().State(&scripted)) {
++      if (out_state) *out_state = scripted;
++      return X_ERROR_SUCCESS;
++    }
++  }
+   if (!assignment_) {
+     return X_ERROR_DEVICE_NOT_CONNECTED;
+   }
+@@ -253,6 +350,7 @@ X_RESULT InputSystem::GetState(uint32_t user_index, X_INPUT_STATE* out_state) {
+ 
+ X_RESULT InputSystem::SetState(uint32_t user_index, X_INPUT_VIBRATION* vibration) {
+   SCOPE_profile_cpu_f("hid");
++  std::lock_guard lock(mutex_);  // guest threads poll input concurrently; RefreshDevices rebuilds devices_
+   if (!assignment_) {
+     return X_ERROR_DEVICE_NOT_CONNECTED;
+   }
+@@ -295,6 +393,45 @@ X_RESULT InputSystem::SetState(uint32_t user_index, X_INPUT_VIBRATION* vibration
+ X_RESULT InputSystem::GetKeystroke(uint32_t user_index, uint32_t flags,
+                                    X_INPUT_KEYSTROKE* out_keystroke) {
+   SCOPE_profile_cpu_f("hid");
++  std::lock_guard lock(mutex_);  // guest threads poll input concurrently; RefreshDevices rebuilds devices_
++  // The scripted pad must also produce keystrokes: the title/legal screens and many menus wait for
++  // XInputGetKeystroke ("press any button"), which the state override alone never satisfies.
++  if (user_index == 0) {
++    X_INPUT_STATE scripted = {};
++    if (InputScript::Get().State(&scripted)) {
++      const uint16_t buttons = scripted.gamepad.buttons;
++      const uint16_t pressed = uint16_t(buttons & ~script_prev_buttons_);
++      script_prev_buttons_ = buttons;
++      if (pressed) {
++        const uint16_t bit = uint16_t(pressed & uint16_t(-int16_t(pressed)));
++        uint16_t vk = 0;
++        switch (bit) {
++          case 0x0001: vk = 0x5804; break;  // VK_PAD_DPAD_UP
++          case 0x0002: vk = 0x5805; break;  // VK_PAD_DPAD_DOWN
++          case 0x0004: vk = 0x5806; break;  // VK_PAD_DPAD_LEFT
++          case 0x0008: vk = 0x5807; break;  // VK_PAD_DPAD_RIGHT
++          case 0x0010: vk = 0x5810; break;  // VK_PAD_START
++          case 0x0020: vk = 0x5811; break;  // VK_PAD_BACK
++          case 0x0040: vk = 0x5812; break;  // VK_PAD_LTHUMB_PRESS
++          case 0x0080: vk = 0x5813; break;  // VK_PAD_RTHUMB_PRESS
++          case 0x0100: vk = 0x5814; break;  // VK_PAD_LSHOULDER
++          case 0x0200: vk = 0x5815; break;  // VK_PAD_RSHOULDER
++          case 0x1000: vk = 0x5800; break;  // VK_PAD_A
++          case 0x2000: vk = 0x5801; break;  // VK_PAD_B
++          case 0x4000: vk = 0x5802; break;  // VK_PAD_X
++          case 0x8000: vk = 0x5803; break;  // VK_PAD_Y
++          default: break;
++        }
++        if (vk && out_keystroke) {
++          *out_keystroke = {};
++          out_keystroke->virtual_key = vk;
++          out_keystroke->flags = 0x0001;  // XINPUT_KEYSTROKE_KEYDOWN
++          out_keystroke->user_index = uint8_t(user_index);
++          return X_ERROR_SUCCESS;
++        }
++      }
++    }
++  }
+   if (!assignment_) {
+     return X_ERROR_DEVICE_NOT_CONNECTED;
+   }
