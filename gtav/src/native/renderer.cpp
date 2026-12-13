@@ -935,7 +935,12 @@ class Renderer {
         REXLOG_ERROR("[native] frame fence lost with DEVICE_LOST; last draw: {}", Backend::LastDrawInfo());
         device_lost_requested_.store(true, std::memory_order_release);
       } else {
-        REXLOG_WARN("[native] frame fence still unsignalled after 120 s (slow frame), continuing");
+        // An unsignalled fence after 120 s is a hung job, not a slow frame (the world transition
+        // peaks at 20-40 s): continuing reused a fence that never signals and left the renderer
+        // stuck on frame 0 until a reboot. Replace the device at the next Present instead.
+        REXLOG_ERROR("[native] frame fence still unsignalled after 120 s: forcing device re-creation; last draw: {}",
+                     Backend::LastDrawInfo());
+        device_lost_requested_.store(true, std::memory_order_release);
       }
       return;
     }
