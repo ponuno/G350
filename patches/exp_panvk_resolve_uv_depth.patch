@@ -1,0 +1,136 @@
+diff --git a/gtav/src/native/backend.cpp b/gtav/src/native/backend.cpp
+index cbd28f4..37d34a9 100644
+--- a/gtav/src/native/backend.cpp
++++ b/gtav/src/native/backend.cpp
+@@ -2628,8 +2628,16 @@ struct Backend::Impl {
+     list->setGraphicsDescriptorSet(sampler_set.get(), 1);
+     if (RenderDescriptorSet* ring = RingSet()) list->setGraphicsDescriptorSet(ring, 2);
+     float scale = 1.0f;
+-    int32_t push[6] = {int32_t(scratch.descriptor), 0, 0, 0, 0, 3};
++    int32_t push[10] = {int32_t(scratch.descriptor), 0, 0, 0, 0, 0, 0, 0, 0, 0};
+     std::memcpy(&push[4], &scale, 4);
++    {
++      // The alias reads a 2x-sized source into a w x h target (mode 3 in the old shader).
++      const float zero = 0.0f, sw = float(2 * w), sh = float(2 * h);
++      std::memcpy(&push[6], &zero, 4);
++      std::memcpy(&push[7], &zero, 4);
++      std::memcpy(&push[8], &sw, 4);
++      std::memcpy(&push[9], &sh, 4);
++    }
+     list->setGraphicsPushConstants(0, push, 0, sizeof(push));
+     list->drawInstanced(3, 1, 0, 0);
+     t->written = ++target_serial;
+@@ -3064,7 +3072,7 @@ struct Backend::Impl {
+       set.end();
+       lb.addDescriptorSet(set);
+     }
+-    lb.addPushConstant(0, 4, 24, RenderShaderStageFlag::VERTEX | RenderShaderStageFlag::PIXEL);
++    lb.addPushConstant(0, 4, 40, RenderShaderStageFlag::VERTEX | RenderShaderStageFlag::PIXEL);
+     lb.end();
+     layout = lb.create(device);
+     // Second layout: the same sets, but set 2 is the upload chunk as a storage buffer. Guest shaders
+@@ -3086,7 +3094,7 @@ struct Backend::Impl {
+       sb.addDescriptorSet(tset);   // 0
+       sb.addDescriptorSet(sset);   // 1
+       sb.addDescriptorSet(rset);   // 2
+-      sb.addPushConstant(0, 4, 24, RenderShaderStageFlag::VERTEX | RenderShaderStageFlag::PIXEL);
++      sb.addPushConstant(0, 4, 40, RenderShaderStageFlag::VERTEX | RenderShaderStageFlag::PIXEL);
+       sb.end();
+       layout_ssbo = sb.create(device);
+       REXLOG_INFO("[native] set 4 SSBO layout: {}", layout_ssbo != nullptr);
+@@ -3108,7 +3116,7 @@ struct Backend::Impl {
+       tb.addDescriptorSet(tset2);  // 0
+       tb.addDescriptorSet(sset2);  // 1
+       tb.addDescriptorSet(rset2);  // 2
+-      tb.addPushConstant(0, 4, 24, RenderShaderStageFlag::VERTEX | RenderShaderStageFlag::PIXEL);
++      tb.addPushConstant(0, 4, 40, RenderShaderStageFlag::VERTEX | RenderShaderStageFlag::PIXEL);
+       tb.end();
+       layout_texel = tb.create(device);
+       REXLOG_INFO("[native] set 4 texel layout: {}", layout_texel != nullptr);
+@@ -6567,9 +6575,16 @@ struct Backend::Impl {
+     list->setGraphicsDescriptorSet(sampler_set.get(), 1);
+     if (RenderDescriptorSet* ring = RingSet()) list->setGraphicsDescriptorSet(ring, 2);
+     float one = 1.0f;
+-    int32_t push[6] = {int32_t(src->descriptor), int32_t(src->stencil_descriptor), sx1 - spx, sy1 - spy, 0,
+-                       (words[1] & 0x3F) == 23 ? 1 : 0};
++    int32_t push[10] = {int32_t(src->descriptor), int32_t(src->stencil_descriptor), sx1 - spx, sy1 - spy, 0,
++                        (words[1] & 0x3F) == 23 ? 1 : 0, 0, 0, 0, 0};
+     std::memcpy(&push[4], &one, 4);
++    {
++      const float u0 = float(sx1), v0 = float(sy1), du = float(sx2 - sx1), dv = float(sy2 - sy1);
++      std::memcpy(&push[6], &u0, 4);
++      std::memcpy(&push[7], &v0, 4);
++      std::memcpy(&push[8], &du, 4);
++      std::memcpy(&push[9], &dv, 4);
++    }
+     list->setGraphicsPushConstants(0, push, 0, sizeof(push));
+     list->drawInstanced(3, 1, 0, 0);
+     if (dumping && dump_small_readback && dump_small.size() < kSmallSlots) {
+@@ -7492,8 +7507,16 @@ struct Backend::Impl {
+       static const bool float24_round = !std::getenv("GTAV_NATIVE_DEPTH_FLOAT24") ||
+                                         std::string(std::getenv("GTAV_NATIVE_DEPTH_FLOAT24")) != "0";
+       int32_t mode = depth_resolve ? (float24_round && regs::Depth(r).float24 ? 2 : 0) : (encode_7e3 ? 1 : 0);
+-      int32_t push[6] = {int32_t(src_descriptor), 0, sx1 - spx, sy1 - spy, 0, mode};
++      int32_t push[10] = {int32_t(src_descriptor), 0, sx1 - spx, sy1 - spy, 0, mode, 0, 0, 0, 0};
+       std::memcpy(&push[4], &scale, 4);
++      // Source texel rectangle for PSResolve (host texels of the source texture).
++      {
++        const float u0 = float(sx1), v0 = float(sy1), du = float(sx2 - sx1), dv = float(sy2 - sy1);
++        std::memcpy(&push[6], &u0, 4);
++        std::memcpy(&push[7], &v0, 4);
++        std::memcpy(&push[8], &du, 4);
++        std::memcpy(&push[9], &dv, 4);
++      }
+       list->setGraphicsPushConstants(0, push, 0, sizeof(push));
+       rtrace("shader-pre-draw");
+       list->drawInstanced(3, 1, 0, 0);
+diff --git a/gtav/src/native/shaders/native_blit.hlsl b/gtav/src/native/shaders/native_blit.hlsl
+index d344a58..631db13 100644
+--- a/gtav/src/native/shaders/native_blit.hlsl
++++ b/gtav/src/native/shaders/native_blit.hlsl
+@@ -9,6 +9,8 @@ struct PushConstants {
+     float Scale;           // color resolves: value conversion between source and destination
+     uint Mode;             // color resolves: 1 = re-encode float channels as 7e3 bit patterns,
+                            // 3 = 2x nearest upscale (4x MSAA EDRAM read as a 1x surface)
++    float2 UVOrigin;       // resolves: UV of the source rectangle in the source texture
++    float2 UVScale;        // resolves: UV size of the source rectangle
+ };
+ 
+ [[vk::push_constant]] ConstantBuffer<PushConstants> g_Push;
+@@ -27,8 +29,9 @@ float4 PSMain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
+ 
+ // Depth resolve: copy depth texels (depth-aspect view of the depth target) into an R32_FLOAT
+ // target; the resolve rectangle is the viewport, SourceMinusDest maps it back to the source.
+-float PSDepth(float4 position : SV_Position) : SV_Target {
+-    int2 source = int2(position.xy) + g_Push.SourceMinusDest;
++float PSDepth(float2 uv : TEXCOORD0) : SV_Target {
++    // FragCoord-free (see PSResolve): SV_Position in a resolve draw trips the PanVK v7 tiler.
++    int2 source = int2(g_Push.UVOrigin + uv * g_Push.UVScale);
+     float d = g_Textures[g_Push.TextureIndex].Load(int3(source, 0)).r;
+     if (g_Push.Mode == 2) {
+         // D24FS8 source: the Xbox stores depth as 20e4 (20-bit mantissa, truncated, as Xenia's
+@@ -56,8 +59,11 @@ uint Float32To7e3(float f) {
+     return ((u + 0x7FFF + ((u >> 16) & 1)) >> 16) & 0x3FF;
+ }
+ 
+-float4 PSResolve(float4 position : SV_Position) : SV_Target {
+-    int2 source = (g_Push.Mode == 3 ? int2(position.xy) / 2 : int2(position.xy)) + g_Push.SourceMinusDest;
++float4 PSResolve(float2 uv : TEXCOORD0) : SV_Target {
++    // PanVK v7: a resolve draw that reads SV_Position trips the panfrost tiler (TILE_RANGE_FAULT),
++    // and a resolve that samples through the sampler hangs the job. Map the interpolated UV to the
++    // source texel rectangle by hand and fetch with Load instead.
++    int2 source = int2(g_Push.UVOrigin + uv * g_Push.UVScale);
+     float4 v = g_Textures[g_Push.TextureIndex].Load(int3(source, 0)) * g_Push.Scale;
+     if (g_Push.Mode == 1) {
+         // EDRAM holds 2_10_10_10_FLOAT and the guest resolves it as fixed 2_10_10_10: the raw
+@@ -84,8 +90,8 @@ uint Float32To20e4(float f) {
+ // Depth resolve as the raw D24S8 word, for guests that fetch it through an 8888 view: the
+ // texel components (x = stencil, y..w = depth bits 0-7, 8-15, 16-23) are written already
+ // swizzled ZYXW, the swizzle GTA V samples it with. Mode 1: float24 depth (k_24_8_FLOAT).
+-float4 PSDepthPack(float4 position : SV_Position) : SV_Target {
+-    int2 source = int2(position.xy) + g_Push.SourceMinusDest;
++float4 PSDepthPack(float2 uv : TEXCOORD0) : SV_Target {
++    int2 source = int2(g_Push.UVOrigin + uv * g_Push.UVScale);
+     float depth = g_Textures[g_Push.TextureIndex].Load(int3(source, 0)).r;
+     uint stencil = g_UintTextures[g_Push.SamplerIndex].Load(int3(source, 0)).r & 0xFF;
+     uint d = g_Push.Mode == 1 ? Float32To20e4(depth) : uint(saturate(depth) * 16777215.0 + 0.5);
