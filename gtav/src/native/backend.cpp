@@ -3640,6 +3640,15 @@ struct Backend::Impl {
     if (!t.texture)
       t.texture = device->createTexture(depth ? RenderTextureDesc::DepthTarget(tw, th, t.format, ms)
                                               : RenderTextureDesc::ColorTarget(tw, th, t.format, ms));
+    static const uint32_t target_dbg = [] {
+      const char* e = std::getenv("GTAV_TARGET_DBG");
+      return e ? uint32_t(std::strtoul(e, nullptr, 16)) : 0u;
+    }();
+    if (target_dbg && base == target_dbg)
+      REXLOG_INFO("[native] targetdbg {:08X} frame {}: req {}x{} pitch {} fmt {} depth {} msaa {} scale {:.3f} "
+                  "host {}x{} grow {} tex {}",
+                  base, frame, width, height, pitch, format, depth, msaa, t.scale, tw, th, old_texture != nullptr,
+                  fmt::ptr(t.texture.get()));
     if (!t.texture) {
       // The 1 GB board runs out of GPU memory during loading; the Mali driver then returns null.
       // Using that target faulted the GPU (DATA_INVALID_FAULT) right after a failed 264-page
@@ -4157,6 +4166,15 @@ struct Backend::Impl {
     if (!fb) {
       RenderFramebufferDesc desc(attachments, count, depth ? depth->texture.get() : nullptr);
       fb = device->createFramebuffer(desc);
+      static uint32_t fb_dbg_n = 0;
+      if (std::getenv("GTAV_TARGET_DBG") && fb_dbg_n++ < 40) {
+        std::string att;
+        for (uint32_t i = 0; i < count; i++)
+          att += fmt::format(" {}x{}->{}x{} sc{:.2f}", color[i]->width, color[i]->height,
+                             Sz(color[i]->width, color[i]->scale), Sz(color[i]->height, color[i]->scale),
+                             color[i]->scale);
+        REXLOG_INFO("[native] fbdgb new fb count {}{}", count, att);
+      }
     }
     list->setFramebuffer(fb.get());
     if (pass_times)
@@ -6265,9 +6283,10 @@ struct Backend::Impl {
                                views[i].size, bsz);
       }
       std::string detail = fmt::format(
-          "push {:#x}/{:#x}/{:#x} addr {} d#{} target {:08X} {}x{} scale {:.3f} depth {}x{} vp {:.1f},{:.1f} "
+          "push {:#x}/{:#x}/{:#x} addr {} d#{} cb {:03X} cf {} db {:03X} target {:08X} {}x{} scale {:.3f} depth {}x{} vp {:.1f},{:.1f} "
           "{:.1f}x{:.1f} sc {}x{} count {} prim {} {} ib {:08X}/{} first {} ilv {} streams{}",
-          push[0], push[1], push[2], addr, draws_this_frame, d.render_targets[0], count ? color[0]->width : 0,
+          push[0], push[1], push[2], addr, draws_this_frame, regs::Color(r, 0).base,
+          uint32_t(regs::Color(r, 0).format), regs::Depth(r).base, d.render_targets[0], count ? color[0]->width : 0,
           count ? color[0]->height : 0, count ? color[0]->scale : 1.0f, depth ? depth->width : 0,
           depth ? depth->height : 0, vp.x, vp.y, vp.width, vp.height, scissor.right - scissor.left,
           scissor.bottom - scissor.top, draw_count, d.primitive, d.indexed ? "idx" : "arr", d.index_address,
