@@ -1,29 +1,33 @@
 diff --git a/include/rex/input/input_system.h b/include/rex/input/input_system.h
-index 1cb3faa5..efc21cc6 100644
+index 1cb3faa5..49677031 100644
 --- a/include/rex/input/input_system.h
 +++ b/include/rex/input/input_system.h
-@@ -11,6 +11,7 @@
+@@ -11,6 +11,8 @@
   */
  
  #include <memory>
 +#include <mutex>
++#include <chrono>
  #include <vector>
  
  #include <rex/input/device_assignment.h>
-@@ -65,6 +66,11 @@ class InputSystem : public system::IInputSystem {
+@@ -65,6 +67,14 @@ class InputSystem : public system::IInputSystem {
    // does not renumber pad two.
    std::vector<DeviceInfo> devices_;
    std::vector<InputDriver*> device_owners_;
 +  // Byte 0 of --input_script: the previous scripted button mask, so GetKeystroke can synthesise
 +  // the button transitions the guest polls for "press any button" screens.
 +  uint16_t script_prev_buttons_ = 0;
++  // A "press any button" screen may poll long after the scripted tap began; while a scripted
++  // button is held, re-emit the key-down every few seconds so the press is never missed.
++  std::chrono::steady_clock::time_point script_last_keystroke_{};
 +  // Serializes the public X* entry points (several guest threads poll input at once).
 +  std::recursive_mutex mutex_;
  };
  
  /// Create a default InputSystem with SDL + NOP drivers.
 diff --git a/src/input/input_system.cpp b/src/input/input_system.cpp
-index 813bb1c9..c9f41ade 100644
+index 813bb1c9..3495d0f4 100644
 --- a/src/input/input_system.cpp
 +++ b/src/input/input_system.cpp
 @@ -10,7 +10,12 @@
@@ -148,7 +152,7 @@ index 813bb1c9..c9f41ade 100644
      return X_ERROR_DEVICE_NOT_CONNECTED;
    }
  
-@@ -214,6 +303,14 @@ X_RESULT InputSystem::GetCapabilities(uint32_t user_index, uint32_t flags,
+@@ -214,6 +303,20 @@ X_RESULT InputSystem::GetCapabilities(uint32_t user_index, uint32_t flags,
  
  X_RESULT InputSystem::GetState(uint32_t user_index, X_INPUT_STATE* out_state) {
    SCOPE_profile_cpu_f("hid");
@@ -156,6 +160,12 @@ index 813bb1c9..c9f41ade 100644
 +  if (user_index == 0) {
 +    X_INPUT_STATE scripted = {};
 +    if (InputScript::Get().State(&scripted)) {
++      static uint64_t dbg_state_calls = 0;
++      if ((++dbg_state_calls % 100) == 0) {
++        REXLOG_INFO("input dbg: GetState#{} user {} scripted 1 buttons {:04X} lx {} ly {}", dbg_state_calls,
++                    user_index, uint16_t(scripted.gamepad.buttons), int(scripted.gamepad.thumb_lx),
++                    int(scripted.gamepad.thumb_ly));
++      }
 +      if (out_state) *out_state = scripted;
 +      return X_ERROR_SUCCESS;
 +    }
@@ -163,7 +173,7 @@ index 813bb1c9..c9f41ade 100644
    if (!assignment_) {
      return X_ERROR_DEVICE_NOT_CONNECTED;
    }
-@@ -253,6 +350,7 @@ X_RESULT InputSystem::GetState(uint32_t user_index, X_INPUT_STATE* out_state) {
+@@ -253,6 +356,7 @@ X_RESULT InputSystem::GetState(uint32_t user_index, X_INPUT_STATE* out_state) {
  
  X_RESULT InputSystem::SetState(uint32_t user_index, X_INPUT_VIBRATION* vibration) {
    SCOPE_profile_cpu_f("hid");
@@ -171,21 +181,35 @@ index 813bb1c9..c9f41ade 100644
    if (!assignment_) {
      return X_ERROR_DEVICE_NOT_CONNECTED;
    }
-@@ -295,6 +393,45 @@ X_RESULT InputSystem::SetState(uint32_t user_index, X_INPUT_VIBRATION* vibration
+@@ -295,6 +399,62 @@ X_RESULT InputSystem::SetState(uint32_t user_index, X_INPUT_VIBRATION* vibration
  X_RESULT InputSystem::GetKeystroke(uint32_t user_index, uint32_t flags,
                                     X_INPUT_KEYSTROKE* out_keystroke) {
    SCOPE_profile_cpu_f("hid");
 +  std::lock_guard lock(mutex_);  // guest threads poll input concurrently; RefreshDevices rebuilds devices_
++  static uint64_t dbg_ks_calls = 0;
++  ++dbg_ks_calls;
++  if ((dbg_ks_calls % 50) == 1)
++    REXLOG_INFO("input dbg: GetKeystroke#{} user {} flags {}", dbg_ks_calls, user_index, flags);
 +  // The scripted pad must also produce keystrokes: the title/legal screens and many menus wait for
 +  // XInputGetKeystroke ("press any button"), which the state override alone never satisfies.
-+  if (user_index == 0) {
++  // XUSER_INDEX_ANY (0xFF) is what most titles pass ("any controller"); the keystroke must then
++  // report the concrete user that produced it, not 0xFF.
++  if (user_index == 0 || user_index == 0xFF) {
 +    X_INPUT_STATE scripted = {};
 +    if (InputScript::Get().State(&scripted)) {
 +      const uint16_t buttons = scripted.gamepad.buttons;
 +      const uint16_t pressed = uint16_t(buttons & ~script_prev_buttons_);
 +      script_prev_buttons_ = buttons;
-+      if (pressed) {
-+        const uint16_t bit = uint16_t(pressed & uint16_t(-int16_t(pressed)));
++      // Edge on a new button, or a periodic re-trigger while a button stays held: the game may poll
++      // input once per decoded video frame (minutes on this CPU), so a 0.35 s tap is never seen.
++      uint16_t trigger = pressed;
++      const auto now = std::chrono::steady_clock::now();
++      if (!trigger && buttons &&
++          now - script_last_keystroke_ > std::chrono::seconds(3)) {
++        trigger = uint16_t(buttons & uint16_t(-int16_t(buttons)));  // lowest held button
++      }
++      if (trigger) {
++        const uint16_t bit = uint16_t(trigger & uint16_t(-int16_t(trigger)));
 +        uint16_t vk = 0;
 +        switch (bit) {
 +          case 0x0001: vk = 0x5804; break;  // VK_PAD_DPAD_UP
@@ -208,7 +232,10 @@ index 813bb1c9..c9f41ade 100644
 +          *out_keystroke = {};
 +          out_keystroke->virtual_key = vk;
 +          out_keystroke->flags = 0x0001;  // XINPUT_KEYSTROKE_KEYDOWN
-+          out_keystroke->user_index = uint8_t(user_index);
++          out_keystroke->user_index = 0;  // the scripted pad is user 0 even for XUSER_INDEX_ANY
++          script_last_keystroke_ = now;
++          REXLOG_INFO("input dbg: synthesised keystroke vk {:04X} for user {} (requested {})", vk, 0,
++                      user_index);
 +          return X_ERROR_SUCCESS;
 +        }
 +      }

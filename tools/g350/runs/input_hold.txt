@@ -1,0 +1,4 @@
+# A is held for 30 minutes: during the intro the guest polls input about once per decoded
+# video frame (minutes on this CPU), so a short tap is almost never observed.
+# start duration buttons lt rt lx ly rx ry
+0.00 1800.00 1000 0 0 0 0 0 0
