@@ -3,14 +3,14 @@
 
 Mali-G31 (and many mobile GPUs) has no VK_EXT_descriptor_indexing runtime descriptor arrays, so
 every pipeline using XenosRecomp's `Texture2D g_Texture2DDescriptorHeap[]` fails to compile. The
-native renderer's heap holds 128 textures and 32 samplers, so turn each image/sampler runtime
+native renderer's heap holds 256 textures and 32 samplers, so turn each image/sampler runtime
 array into OpTypeArray with that length and drop the RuntimeDescriptorArray capability.
 """
 import pathlib
 import struct
 import sys
 
-TEXTURE_COUNT = 64
+TEXTURE_COUNT = 256
 SAMPLER_COUNT = 32
 
 CAP_RUNTIME_DESCRIPTOR_ARRAY = 5302

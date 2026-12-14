@@ -6,6 +6,33 @@ guest frame 1402. Frame 1403 completed 13 shader draws before the crash.
 The backend counter increments at entry to Execute, whereas rtrace uses the
 guest frame index. In this run backend 1404 corresponds to guest 1403.
 
+## Verify shader bounds before testing
+
+On 06cb2be, PSResolve declared 64 sampled images while the backend allocated
+256 slots. Both observed source indices (69 and 228) exceed the old shader
+bound. Rebuild the native headers with DXC, including when using prebuilt
+headers. Check the actual generated shader from the repository root.
+
+```sh
+cmake --build build-g350 --target gtav_fast -j 12
+python3 tools/g350/gr52/check_texture_heap.py build-g350/native_shaders/native_resolve_ps.h
+```
+
+Expect `{256: 1}`. External guest modules are separate. Audit a local copy
+of the deployed corpus with `python3 tools/g350/gr52/check_texture_heap.py spirv_bda`.
+If the report lists 64, use a fresh directory for an optional migration.
+
+```sh
+python3 tools/g350/gr52/check_texture_heap.py spirv_bda --output spirv_bda_256
+python3 tools/g350/gr52/check_texture_heap.py spirv_bda_256
+```
+
+The script only expands fixed 64-element sampled image arrays at set 0 binding 0
+with direct SPIR-V decorations. It preserves unrelated constants and sidecars.
+Runtime or unknown sizes need separate review. Keep the original directory.
+After copying the new directory to the board, select it for one run with
+`GTAV_GR52_SPIRV_DIR=/storage/roms/gtav/spirv_bda_256 sh run_gr52_evicttest.sh control`.
+
 ## Run one mode per launch
 
 Rebuild gtav_fast and deploy **both** the binary as runtime_candidate27/gtav_fast_candidate
@@ -14,12 +41,20 @@ over SSH. Leave offscreen capture enabled to keep Wayland presentation out of th
 
 | Command | What changes |
 | --- | --- |
-| `sh run_gr52_evicttest.sh control` | Trace the existing guard path with the new binary. |
+| `sh run_gr52_evicttest.sh control` | Test corrected shader bounds and attachment extents first. |
+| `sh run_gr52_evicttest.sh single` | Use a separate layout with one sampled image for single-sample color PSResolve draws. |
+| `sh run_gr52_evicttest.sh single-transfer` | Transfer eligible regions and use the single-image shader for conversions. |
 | `sh run_gr52_evicttest.sh pitch` | Separate pitches for single-sample color base 000 (storage format 0) and depth base 020. |
 | `sh run_gr52_evicttest.sh transfer` | Use image copies for compatible single-sample color resolves, preserving the destination outside the rectangle. |
 | `sh run_gr52_evicttest.sh snapshot` | Copy bound texture and sampler sets on first write and keep older versions through the frame fence. |
 | `sh run_gr52_evicttest.sh serial` | Use a single mutex for backend graphics pipeline creation and indexed and non-indexed draws. |
 | `sh run_gr52_evicttest.sh both` | Enable both experiments. |
+
+Try control first. In single mode look for `single_resolve=true` and
+`single-source`. The logged src index still identifies the original target.
+The isolated shader binds its view directly at index zero. Descriptor sets
+stay alive until the frame fence and contribute to the snapshots count.
+Check for any remaining `undersized attachment` or pipeline creation errors.
 
 The default is control. All modes force direct command recording while keeping async
 compilation enabled. Serial can be very slow. Snapshot adds CPU work and memory use.

@@ -14,8 +14,8 @@ struct PushConstants {
 };
 
 [[vk::push_constant]] ConstantBuffer<PushConstants> g_Push;
-Texture2D<float4> g_Textures[64] : register(t0, space0);
-Texture2D<uint4> g_UintTextures[64] : register(t0, space0);  // same heap, integer views (stencil)
+Texture2D<float4> g_Textures[256] : register(t0, space0);
+Texture2D<uint4> g_UintTextures[256] : register(t0, space0);  // same heap, integer views (stencil)
 SamplerState g_Samplers[32] : register(s0, space1);
 
 // VSMain writes TEXCOORD1 at location 1 (TEXCOORD0 is at location 0). The resolve/depth entry
@@ -72,6 +72,10 @@ uint Float32To7e3(float f) {
     return ((u + 0x7FFF + ((u >> 16) & 1)) >> 16) & 0x3FF;
 }
 
+#ifdef GTAV_SINGLE_RESOLVE
+Texture2D<float4> g_ResolveSource : register(t0, space0);
+#endif
+
 float4 PSResolve(ScreenPosIn i) : SV_Target {
     float4 screenPos = i.screenPos;
     // PanVK v7: a resolve draw that reads the builtin SV_Position trips the panfrost tiler
@@ -79,7 +83,11 @@ float4 PSResolve(ScreenPosIn i) : SV_Target {
     // pixel-centre coordinates but does not activate that path.
     int2 dest = int2(screenPos.xy);
     int2 source = (g_Push.Mode == 3 ? dest / 2 : dest) + g_Push.SourceMinusDest;
+#ifdef GTAV_SINGLE_RESOLVE
+    float4 v = g_ResolveSource.Load(int3(source, 0)) * g_Push.Scale;
+#else
     float4 v = g_Textures[g_Push.TextureIndex].Load(int3(source, 0)) * g_Push.Scale;
+#endif
     if (g_Push.Mode == 1) {
         // EDRAM holds 2_10_10_10_FLOAT and the guest resolves it as fixed 2_10_10_10: the raw
         // 7e3 bit patterns land in the texture as 10-bit unorm values.

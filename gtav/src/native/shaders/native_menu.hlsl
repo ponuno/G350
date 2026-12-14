@@ -9,7 +9,7 @@ struct PushConstants {
 };
 
 [[vk::push_constant]] ConstantBuffer<PushConstants> g_Push;
-Texture2D<float4> g_Textures[64] : register(t0, space0);
+Texture2D<float4> g_Textures[256] : register(t0, space0);
 SamplerState g_Samplers[32] : register(s0, space1);
 
 // Vertices come in as an ordinary vertex buffer (ImDrawVert: float2 pos, float2 uv, RGBA8): no
