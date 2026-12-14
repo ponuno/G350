@@ -1,6 +1,16 @@
 #!/bin/sh
 # GR52 MINI (RK3562 / Mali-G52, vendor blob g29p1-12eac0) test run.
 # Trace resolves with eviction enabled and 32 slots reserved for render surfaces.
+# Choose one experiment per process. Presence flags must be unset, even "0" enables them.
+mode=${1:-control}
+unset GTAV_GR52_SERIAL_DRAW GTAV_GR52_SNAPSHOT_SETS
+case "$mode" in
+  control) ;;
+  serial) export GTAV_GR52_SERIAL_DRAW=1 ;;
+  snapshot) export GTAV_GR52_SNAPSHOT_SETS=1 ;;
+  both) export GTAV_GR52_SERIAL_DRAW=1 GTAV_GR52_SNAPSHOT_SETS=1 ;;
+  *) echo "Usage: $0 [control|snapshot|serial|both]" >&2; exit 2 ;;
+esac
 BASE=/storage/roms/gtav
 CAND=$BASE/runtime_candidate27
 SPIRV=$BASE/spirv_bda
@@ -25,10 +35,10 @@ export GTAV_RESOLVE_TRACE=1
 unset GTAV_NATIVE_NO_EVICT
 export GTAV_GR52_RESERVE_TARGETS=1
 cd "$CAND" || exit 1
-RUN=$BASE/logs/gr52_guard_$(date +%Y%m%d_%H%M%S)_$$
+RUN=$BASE/logs/gr52_guard_${mode}_$(date +%Y%m%d_%H%M%S)_$$
 F=$RUN.log
 E=$RUN.err
-echo "log=$F stderr=$E"
+echo "mode=$mode log=$F stderr=$E"
 mkdir -p "$CAND/logs" || exit 1
 shot=0
 setsid ./gtav_fast_candidate --game_data_root=$BASE/data/game --update_data_root=$BASE/data/update \
@@ -36,7 +46,7 @@ setsid ./gtav_fast_candidate --game_data_root=$BASE/data/game --update_data_root
   --gpu_skip_rendering=true --vulkan_skip_rendering_small_shared_memory=true \
   --vulkan_require_fill_mode_non_solid=false --vulkan_require_geometry_shader=false --gpu_skip_rendering_lag_ms=0 --vulkan_device=0 \
   --vsync=false --gtav_native_vsync=true --vulkan_empty_paint=true \
-  --window_width=1280 --window_height=720 --gtav_native_async_pipelines=true \
+  --window_width=1280 --window_height=720 --gtav_native_async_pipelines=true --gtav_native_record_thread=false \
   --gtav_native_render_scale=0.5 --gtav_native_texture_budget_mb=16 --gtav_native_texture_max_dim=32 \
   --gtav_native_buffer_budget_mb=4 --gtav_native_target_budget_mb=768 --gtav_native_target_idle_frames=300 --gtav_native_target_pool_mb=0 --gtav_native_spirv_dir=$SPIRV \
   --gtav_native_compile=false --gtav_native_save_missing_shaders=true --gtav_native_stats=true \

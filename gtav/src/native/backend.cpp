@@ -45,6 +45,7 @@
 #endif
 #include <atomic>
 #include <condition_variable>
+#include <cstdlib>
 #include <deque>
 #include <mutex>
 #include <thread>
@@ -1198,6 +1199,40 @@ static void DumpPipelineDesc(const char* tag, const RenderGraphicsPipelineDesc& 
   std::fflush(stderr);
 }
 
+// Diagnostic only. The compiler workers are detached, so keep the lock alive through shutdown.
+// With direct recording this covers the actual Plume draw calls, including indexed draws.
+bool SerializeMaliDraws() {
+  static const bool enabled = std::getenv("GTAV_GR52_SERIAL_DRAW") != nullptr;
+  return enabled;
+}
+
+std::unique_lock<std::mutex> MaliDrawLock() {
+  if (!SerializeMaliDraws()) return {};
+  static auto* mutex = new std::mutex;
+  return std::unique_lock<std::mutex>(*mutex);
+}
+
+std::atomic<unsigned> active_graphics_compiles{0};
+
+std::unique_ptr<RenderPipeline> CreateGraphicsPipeline(RenderDevice* device, const RenderGraphicsPipelineDesc& desc) {
+  auto lock = MaliDrawLock();
+  ++active_graphics_compiles;
+  auto pipeline = device->createGraphicsPipeline(desc);
+  --active_graphics_compiles;
+  return pipeline;
+}
+
+void DrawInstanced(RenderCommandList* list, uint32_t count, uint32_t instances, uint32_t first, uint32_t base) {
+  auto lock = MaliDrawLock();
+  list->drawInstanced(count, instances, first, base);
+}
+
+void DrawIndexedInstanced(RenderCommandList* list, uint32_t count, uint32_t instances, uint32_t first,
+                          int32_t vertex, uint32_t base) {
+  auto lock = MaliDrawLock();
+  list->drawIndexedInstanced(count, instances, first, vertex, base);
+}
+
 class PipelineCompiler {
  public:
   void Enqueue(RenderDevice* device, std::shared_ptr<PipelineJob> job) {
@@ -1266,7 +1301,7 @@ class PipelineCompiler {
         DumpPipelineDesc("real", d);
         std::fflush(stderr);
       }
-      job->result = device->createGraphicsPipeline(job->desc);
+      job->result = CreateGraphicsPipeline(device, job->desc);
       if (std::getenv("GTAV_SHADER_TRACE")) {
         std::fprintf(stderr, "[native] pipe-compiled vs %016llX ps %016llX -> %d\n",
                      (unsigned long long)job->vs_hash, (unsigned long long)job->ps_hash,
@@ -1555,7 +1590,7 @@ class PipelineWarmer {
                        (unsigned long long)rec->vs, (unsigned long long)rec->ps);
           std::fflush(stderr);
         }
-        pipeline = device_->createGraphicsPipeline(desc);
+        pipeline = CreateGraphicsPipeline(device_, desc);
         if (trace_shaders) {
           REXLOG_INFO("[native] compiled pipeline vs {:016X} ps {:016X} -> {}", rec->vs, rec->ps,
                       pipeline != nullptr);
@@ -2219,7 +2254,7 @@ struct Backend::Impl {
       desc.renderTargetCount = 1;
       desc.renderTargetFormat[0] = format;
       desc.renderTargetBlend[0] = RenderBlendDesc::Copy();
-      p = device->createGraphicsPipeline(desc);
+      p = CreateGraphicsPipeline(device, desc);
       if (!p) {
         static std::unordered_map<uint32_t, bool> logged;
         if (!logged[uint32_t(format)]) {
@@ -2473,7 +2508,7 @@ struct Backend::Impl {
       desc.renderTargetCount = 1;
       desc.renderTargetFormat[0] = format;
       desc.renderTargetBlend[0] = RenderBlendDesc::Copy();
-      pipeline = device->createGraphicsPipeline(desc);
+      pipeline = CreateGraphicsPipeline(device, desc);
       if (!pipeline) {
         static std::unordered_map<uint32_t, bool> blit_logged;
         if (!blit_logged[uint32_t(format)]) {
@@ -2485,12 +2520,12 @@ struct Backend::Impl {
     }
     list->setGraphicsPipelineLayout(layout.get());
     list->setPipeline(pipeline.get());
-    list->setGraphicsDescriptorSet(texture_set.get(), 0);
-    list->setGraphicsDescriptorSet(sampler_set.get(), 1);
+    list->setGraphicsDescriptorSet(BoundTextures(), 0);
+    list->setGraphicsDescriptorSet(BoundSamplers(), 1);
     if (RenderDescriptorSet* ring = RingSet()) list->setGraphicsDescriptorSet(ring, 2);
     uint32_t push[2] = {descriptor, blit_sampler};
     list->setGraphicsPushConstants(0, push, 0, sizeof(push));
-    list->drawInstanced(3, 1, 0, 0);
+    DrawInstanced(list, 3, 1, 0, 0);
   }
 
   // FPS counter (PSDigits) over the bound framebuffer, top-left corner at (x, y).
@@ -2511,7 +2546,7 @@ struct Backend::Impl {
       desc.renderTargetCount = 1;
       desc.renderTargetFormat[0] = format;
       desc.renderTargetBlend[0] = RenderBlendDesc::AlphaBlend();
-      digits_pipeline = device->createGraphicsPipeline(desc);
+      digits_pipeline = CreateGraphicsPipeline(device, desc);
       digits_format = format;
     }
     // Four 14x24 digits 18 apart plus a 4 px margin, at `scale`.
@@ -2520,12 +2555,12 @@ struct Backend::Impl {
     list->setScissors(RenderRect(x, y, x + int32_t(w), y + int32_t(h)));
     list->setGraphicsPipelineLayout(layout.get());
     list->setPipeline(digits_pipeline.get());
-    list->setGraphicsDescriptorSet(texture_set.get(), 0);
-    list->setGraphicsDescriptorSet(sampler_set.get(), 1);
+    list->setGraphicsDescriptorSet(BoundTextures(), 0);
+    list->setGraphicsDescriptorSet(BoundSamplers(), 1);
     if (RenderDescriptorSet* ring = RingSet()) list->setGraphicsDescriptorSet(ring, 2);
     int32_t push[4] = {int32_t(value), int32_t(scale), x, y};
     list->setGraphicsPushConstants(0, push, 0, sizeof(push));
-    list->drawInstanced(3, 1, 0, 0);
+    DrawInstanced(list, 3, 1, 0, 0);
   }
 
   // Settings menu (menu.cpp): ImGui draw lists. Vertices go to the upload ring and are read by
@@ -2582,14 +2617,14 @@ struct Backend::Impl {
       desc.inputElementsCount = 3;
       desc.inputSlots = &slot;
       desc.inputSlotsCount = 1;
-      menu_pipeline = device->createGraphicsPipeline(desc);
+      menu_pipeline = CreateGraphicsPipeline(device, desc);
       menu_format = format;
     }
     list->setGraphicsPipelineLayout(layout.get());
     if (!menu_pipeline) return;  // the driver refused the menu shader
     list->setPipeline(menu_pipeline.get());
-    list->setGraphicsDescriptorSet(texture_set.get(), 0);
-    list->setGraphicsDescriptorSet(sampler_set.get(), 1);
+    list->setGraphicsDescriptorSet(BoundTextures(), 0);
+    list->setGraphicsDescriptorSet(BoundSamplers(), 1);
     if (RenderDescriptorSet* ring = RingSet()) list->setGraphicsDescriptorSet(ring, 2);
     const float w = data->DisplaySize.x, h = data->DisplaySize.y;
     list->setViewports(RenderViewport(0, 0, w, h));
@@ -2619,7 +2654,7 @@ struct Backend::Impl {
         } push{0, uint32_t(cmd.GetTexID()) ? uint32_t(cmd.GetTexID()) : menu_font_descriptor, blit_sampler,
                {2.0f / w, 2.0f / h}};
         list->setGraphicsPushConstants(0, &push, 0, sizeof(push));
-        list->drawIndexedInstanced(cmd.ElemCount, 1, cmd.IdxOffset, int32_t(cmd.VtxOffset), 0);
+        DrawIndexedInstanced(list, cmd.ElemCount, 1, cmd.IdxOffset, int32_t(cmd.VtxOffset), 0);
       }
     }
   }
@@ -2747,8 +2782,8 @@ struct Backend::Impl {
     list->setScissors(RenderRect(0, 0, int32_t(w), int32_t(h)));
     list->setGraphicsPipelineLayout(layout.get());
     list->setPipeline(ResolvePipeline(t->format));
-    list->setGraphicsDescriptorSet(texture_set.get(), 0);
-    list->setGraphicsDescriptorSet(sampler_set.get(), 1);
+    list->setGraphicsDescriptorSet(BoundTextures(), 0);
+    list->setGraphicsDescriptorSet(BoundSamplers(), 1);
     if (RenderDescriptorSet* ring = RingSet()) list->setGraphicsDescriptorSet(ring, 2);
     float scale = 1.0f;
     int32_t push[10] = {int32_t(scratch.descriptor), 0, 0, 0, 0, 3, 0, 0, 0, 0};
@@ -2762,7 +2797,7 @@ struct Backend::Impl {
       std::memcpy(&push[9], &sh, 4);
     }
     list->setGraphicsPushConstants(0, push, 0, sizeof(push));
-    list->drawInstanced(3, 1, 0, 0);
+    DrawInstanced(list, 3, 1, 0, 0);
     t->written = ++target_serial;
   }
 
@@ -3066,9 +3101,81 @@ struct Backend::Impl {
                 released2, freed2, available(), textures.size());
   }
 
+  // Fixed-size sets 0 and 1 have no UPDATE_AFTER_BIND. In snapshot mode copy a
+  // bound set on its first subsequent write. A burst of writes before the next
+  // bind needs just one copy. Keep old versions until the frame fence signals.
+  struct ImageBinding {
+    RenderTexture* texture;
+    RenderTextureLayout layout;
+    RenderTextureView* view;
+  };
+  ImageBinding images[kTextureDescriptors]{};
+  RenderSampler* sampler_bindings[kSamplerDescriptors]{};
+  bool snapshot_sets = false, trace_sets = false;
+  bool textures_bound = false, samplers_bound = false;
+  uint32_t bound_writes = 0;
+  using OldSets = std::vector<std::unique_ptr<RenderDescriptorSet>>;
+  OldSets old_sets;
+
+  RenderDescriptorSet* BoundTextures() {
+    textures_bound = true;
+    return texture_set.get();
+  }
+
+  RenderDescriptorSet* BoundSamplers() {
+    samplers_bound = true;
+    return sampler_set.get();
+  }
+
+  void BeforeHeapWrite(bool textures) {
+    bool& bound = textures ? textures_bound : samplers_bound;
+    if (!bound) return;
+    if (!snapshot_sets) {
+      ++bound_writes;
+      return;
+    }
+    RenderDescriptorSetBuilder builder;
+    builder.begin();
+    if (textures) builder.addTexture(0, kTextureDescriptors);
+    else builder.addSampler(0, kSamplerDescriptors);
+    builder.end();
+    auto next = builder.create(device);
+    if (!next) {
+      std::fprintf(stderr, "[gr52] descriptor snapshot allocation failed after %zu copies\n", old_sets.size());
+      std::fflush(stderr);
+      std::_Exit(91);  // Continuing would mutate a recorded set and invalidate this diagnostic.
+    }
+    if (textures) {
+      for (uint32_t i = 0; i < kTextureDescriptors; ++i) {
+        const auto& b = images[i];
+        next->setTexture(i, b.texture, b.layout, b.view);
+      }
+    } else {
+      for (uint32_t i = 0; i < kSamplerDescriptors; ++i)
+        next->setSampler(i, sampler_bindings[i]);
+    }
+    auto& current = textures ? texture_set : sampler_set;
+    old_sets.push_back(std::move(current));
+    current = std::move(next);
+    bound = false;
+    draw_state.sets = false;
+  }
+
+  void WriteTexture(uint32_t i, RenderTexture* texture, RenderTextureLayout layout, RenderTextureView* view) {
+    BeforeHeapWrite(true);
+    images[i] = {texture, layout, view};
+    texture_set->setTexture(i, texture, layout, view);
+  }
+
+  void WriteSampler(uint32_t i, RenderSampler* sampler) {
+    BeforeHeapWrite(false);
+    sampler_bindings[i] = sampler;
+    sampler_set->setSampler(i, sampler);
+  }
+
   void BindTexture(uint32_t slot, RenderTexture* texture, RenderTextureLayout layout, RenderTextureView* view) {
     if (slot < kFirstTextureDescriptor || slot >= kTextureDescriptors) return;
-    texture_set->setTexture(slot, texture, layout, view);
+    WriteTexture(slot, texture, layout, view);
   }
 
   uint32_t AvailableDescriptors() const {
@@ -3164,6 +3271,11 @@ struct Backend::Impl {
 
   bool Init(RenderDevice* dev) {
     device = dev;
+    snapshot_sets = std::getenv("GTAV_GR52_SNAPSHOT_SETS") != nullptr;
+    trace_sets = std::getenv("GTAV_RESOLVE_TRACE") != nullptr;
+    if (trace_sets || snapshot_sets || SerializeMaliDraws())
+      REXLOG_INFO("[gr52] serial_draw={} snapshot_sets={} frames_in_flight={}",
+                  SerializeMaliDraws(), snapshot_sets, Backend::kFramesInFlight);
     rs = float(std::clamp(REXCVAR_GET(gtav_native_render_scale), 0.5, 1.0));
     g_pixel_scale_inv = 1.0f / rs;
     if (rs != 1.0f) REXLOG_INFO("[native] render scale {:.3f} (full-width targets)", rs);
@@ -3310,7 +3422,7 @@ struct Backend::Impl {
           d.renderTargetCount = 1;
           d.renderTargetFormat[0] = RenderFormat::R16G16B16A16_FLOAT;
           d.renderTargetBlend[0] = blend ? RenderBlendDesc::AlphaBlend() : RenderBlendDesc::Copy();
-          auto pipeline = device->createGraphicsPipeline(d);
+          auto pipeline = CreateGraphicsPipeline(device, d);
           return pipeline != nullptr;
         };
         if (!std::getenv("GTAV_TEST_SKIP_SIMPLE")) {
@@ -3365,13 +3477,13 @@ struct Backend::Impl {
           if (std::getenv("GTAV_TEST_THREAD")) {
             std::atomic<int> ok{0};
             std::thread th([&] {
-              auto p = device->createGraphicsPipeline(rd);
+              auto p = CreateGraphicsPipeline(device, rd);
               ok.store(p != nullptr);
             });
             th.join();
             REXLOG_INFO("[native] test pipeline realdesc-thread: {}", ok.load() != 0);
           } else {
-            auto rp = device->createGraphicsPipeline(rd);
+            auto rp = CreateGraphicsPipeline(device, rd);
             REXLOG_INFO("[native] test pipeline realdesc: {}", rp != nullptr);
           }
         }
@@ -3396,12 +3508,11 @@ struct Backend::Impl {
                                 : RenderTextureViewDimension::TEXTURE_CUBE;
       null_textures[i] = device->createTexture(desc);
       null_views[i] = null_textures[i]->createTextureView(view);
-      texture_set->setTexture(uint32_t(i), null_textures[i].get(), RenderTextureLayout::SHADER_READ,
-                              null_views[i].get());
+      WriteTexture(uint32_t(i), null_textures[i].get(), RenderTextureLayout::SHADER_READ, null_views[i].get());
     }
     // Fixed-size bindings on GR52 lack PARTIALLY_BOUND. Keep every unused entry valid.
     for (uint32_t i = kOverflow; i < kTextureDescriptors; ++i)
-      texture_set->setTexture(i, null_textures[0].get(), RenderTextureLayout::SHADER_READ, null_views[0].get());
+      WriteTexture(i, null_textures[0].get(), RenderTextureLayout::SHADER_READ, null_views[0].get());
     writeback_resolves = REXCVAR_GET(gtav_native) == "on";
     if (writeback_resolves)
       for (auto& pool : query_pools) pool = device->createOcclusionQueryPool(kMaxQueries);
@@ -3413,7 +3524,7 @@ struct Backend::Impl {
     linear.addressU = linear.addressV = linear.addressW = RenderTextureAddressMode::CLAMP;
     blit_sampler = Sampler(linear);
     for (uint32_t i = 0; i < kSamplerDescriptors; ++i)
-      sampler_set->setSampler(i, sampler_objects[blit_sampler].get());
+      WriteSampler(i, sampler_objects[blit_sampler].get());
     blit_vs = device->createShader(g_native_blit_vs, sizeof(g_native_blit_vs), "VSMain", RenderShaderFormat::SPIRV);
     blit_ps = device->createShader(g_native_blit_ps, sizeof(g_native_blit_ps), "PSMain", RenderShaderFormat::SPIRV);
     rectlist_gs = device->createShader(g_native_rectlist_gs, sizeof(g_native_rectlist_gs), "main",
@@ -3444,7 +3555,7 @@ struct Backend::Impl {
       dp.renderTargetCount = 1;
       dp.renderTargetFormat[0] = RenderFormat::R8G8B8A8_UNORM;
       dp.renderTargetBlend[0] = RenderBlendDesc::Copy();
-      depth_pack_pipeline = device->createGraphicsPipeline(dp);
+      depth_pack_pipeline = CreateGraphicsPipeline(device, dp);
     }
     {
       RenderDescriptorSetBuilder textures;
@@ -3537,7 +3648,7 @@ struct Backend::Impl {
     dc.renderTargetCount = 1;
     dc.renderTargetFormat[0] = RenderFormat::R32_FLOAT;
     dc.renderTargetBlend[0] = RenderBlendDesc::Copy();
-    depth_copy_pipeline = device->createGraphicsPipeline(dc);
+    depth_copy_pipeline = CreateGraphicsPipeline(device, dc);
     // GTAV_PIPELINE_WARMUP=1 enables the warmer. It is opt-in on the G350: its four worker threads
     // compile against the device pointer and keep it alive across a device re-creation (they crash
     // after the old device is destroyed), and the cache costs ~40 MB of heap on a 1 GB board.
@@ -3573,7 +3684,7 @@ struct Backend::Impl {
     uint32_t index = uint32_t(sampler_objects.size());
     if (index >= kSamplerDescriptors) return 0;
     sampler_objects.push_back(device->createSampler(desc));
-    sampler_set->setSampler(index, sampler_objects.back().get());
+    WriteSampler(index, sampler_objects.back().get());
     samplers[h] = index;
     return index;
   }
@@ -4397,7 +4508,7 @@ struct Backend::Impl {
       }
       desc.depthTargetFormat = key.depth;
       desc.multisampling = RenderMultisampling(SampleCount(key.samples));
-      pipeline = device->createGraphicsPipeline(desc);
+      pipeline = CreateGraphicsPipeline(device, desc);
       if (!pipeline) {
         list->clearColor(index, color, rects, count);
         return;
@@ -4406,8 +4517,8 @@ struct Backend::Impl {
     auto& ds = draw_state;
     if (!ds.sets) {
       list->setGraphicsPipelineLayout(layout.get());
-      list->setGraphicsDescriptorSet(texture_set.get(), 0);
-      list->setGraphicsDescriptorSet(sampler_set.get(), 1);
+      list->setGraphicsDescriptorSet(BoundTextures(), 0);
+      list->setGraphicsDescriptorSet(BoundSamplers(), 1);
     if (RenderDescriptorSet* ring = RingSet()) list->setGraphicsDescriptorSet(ring, 2);
       ds.sets = true;
     }
@@ -4422,7 +4533,7 @@ struct Backend::Impl {
       const RenderRect& rc = rects ? rects[r] : whole;
       RenderRect scs[4] = {rc, rc, rc, rc};
       list->setScissors(scs, std::max(n, 1u));
-      list->drawInstanced(3, 1, 0, 0);
+      DrawInstanced(list, 3, 1, 0, 0);
     }
     // The next draw sets its pipeline, viewports, scissor and depth bias again; descriptor sets and
     // vertex buffers stay bound (same layout).
@@ -4851,7 +4962,7 @@ struct Backend::Impl {
                    (unsigned long long)vs_hash, (unsigned long long)ps_hash, (unsigned long long)key);
       std::fflush(stderr);
     }
-    std::unique_ptr<RenderPipeline> direct_pipeline = device->createGraphicsPipeline(desc);
+    std::unique_ptr<RenderPipeline> direct_pipeline = CreateGraphicsPipeline(device, desc);
     if (std::getenv("GTAV_SHADER_TRACE")) {
       std::fprintf(stderr, "[native] direct-pipeline done vs %016llX ps %016llX -> %d\n",
                    (unsigned long long)vs_hash, (unsigned long long)ps_hash, direct_pipeline != nullptr);
@@ -4896,7 +5007,7 @@ struct Backend::Impl {
       retry.inputSlotsCount = 0;
       if (retry_logged++ < 24)
         REXLOG_INFO("[native] pipeline {:016X}: retry without vertex inputs", key);
-      direct_pipeline = device->createGraphicsPipeline(retry);
+      direct_pipeline = CreateGraphicsPipeline(device, retry);
       if (direct_pipeline)
         REXLOG_WARN("[native] pipeline {:016X} compiles only without vertex inputs", key);
       else {
@@ -4905,7 +5016,7 @@ struct Backend::Impl {
         retry.specConstants = nullptr;
         if (retry_logged++ < 24)
           REXLOG_INFO("[native] pipeline {:016X}: retry without specialization constants", key);
-        direct_pipeline = device->createGraphicsPipeline(retry);
+        direct_pipeline = CreateGraphicsPipeline(device, retry);
         if (direct_pipeline)
           REXLOG_WARN("[native] pipeline {:016X} compiles only without specialization constants", key);
       }
@@ -6306,8 +6417,8 @@ struct Backend::Impl {
     auto& ds = draw_state;
     if (!ds.sets) {
       list->setGraphicsPipelineLayout(layout.get());
-      list->setGraphicsDescriptorSet(texture_set.get(), 0);
-      list->setGraphicsDescriptorSet(sampler_set.get(), 1);
+      list->setGraphicsDescriptorSet(BoundTextures(), 0);
+      list->setGraphicsDescriptorSet(BoundSamplers(), 1);
       if (ssbo_bound) list->setGraphicsDescriptorSet(ssbo_bound, 2);
       ds.sets = true;
     }
@@ -6319,8 +6430,8 @@ struct Backend::Impl {
     if (ring_mode != 0) {
       // This pipeline's layout declares set 4 as a texel buffer / SSBO, not the default ring image:
       // descriptor sets bound under the other layout are incompatible, so bind them again here.
-      list->setGraphicsDescriptorSet(texture_set.get(), 0);
-      list->setGraphicsDescriptorSet(sampler_set.get(), 1);
+      list->setGraphicsDescriptorSet(BoundTextures(), 0);
+      list->setGraphicsDescriptorSet(BoundSamplers(), 1);
       if (ssbo_bound) list->setGraphicsDescriptorSet(ssbo_bound, 2);
     }
     if (depth) {
@@ -6480,7 +6591,7 @@ struct Backend::Impl {
     }
     if (rect_cpu) {
       draws_this_frame++;
-      list->drawInstanced(uint32_t(rect_src.size() / 3) * 6, 1, 0, 0);
+      DrawInstanced(list, uint32_t(rect_src.size() / 3) * 6, 1, 0, 0);
     } else if (d.primitive == 13 || d.primitive == 5) {
       // Quad list -> triangle list (0 1 2, 0 2 3 per quad); triangle fan -> triangle list (0 i i+1:
       // Metal has no fans, MoltenVK draws nothing).
@@ -6511,7 +6622,7 @@ struct Backend::Impl {
       RenderIndexBufferView view(RenderBufferReference(a.buffer, a.offset), tris * 3 * 4, RenderFormat::R32_UINT);
       BindIndexBuffer(list, view);
       draws_this_frame++;
-      list->drawIndexedInstanced(tris * 3, 1, 0, d.indexed ? d.base_vertex - int32_t(snap_first) : 0, 0);
+      DrawIndexedInstanced(list, tris * 3, 1, 0, d.indexed ? d.base_vertex - int32_t(snap_first) : 0, 0);
     } else if (d.indexed) {
       if (!index_data || !index_bytes) {
         skip_draw("no index data");
@@ -6549,10 +6660,10 @@ struct Backend::Impl {
                       d.vs_hash, view.buffer.offset, view.size, unit, view.buffer.ref != nullptr, first_index, d.count);
       }
       draws_this_frame++;
-      list->drawIndexedInstanced(d.count, 1, first_index, d.base_vertex - int32_t(snap_first), 0);
+      DrawIndexedInstanced(list, d.count, 1, first_index, d.base_vertex - int32_t(snap_first), 0);
     } else {
       draws_this_frame++;
-      list->drawInstanced(draw_count, 1, d.start - snap_first, 0);
+      DrawInstanced(list, draw_count, 1, d.start - snap_first, 0);
     }
     // GTAV_FLUSH_EVERY_DRAW=1: end+submit+wait after every draw and log it, so the last logged draw
     // before a GPU fault is the one whose bindings are invalid (the fault itself is asynchronous).
@@ -6844,15 +6955,15 @@ struct Backend::Impl {
     list->setScissors(RenderRect(spx, spy, spx + sx2 - sx1, spy + sy2 - sy1));
     list->setGraphicsPipelineLayout(layout.get());
     list->setPipeline(depth_pack_pipeline.get());
-    list->setGraphicsDescriptorSet(texture_set.get(), 0);
-    list->setGraphicsDescriptorSet(sampler_set.get(), 1);
+    list->setGraphicsDescriptorSet(BoundTextures(), 0);
+    list->setGraphicsDescriptorSet(BoundSamplers(), 1);
     if (RenderDescriptorSet* ring = RingSet()) list->setGraphicsDescriptorSet(ring, 2);
     float one = 1.0f;
     int32_t push[6] = {int32_t(src->descriptor), int32_t(src->stencil_descriptor), sx1 - spx, sy1 - spy, 0,
                        (words[1] & 0x3F) == 23 ? 1 : 0};
     std::memcpy(&push[4], &one, 4);
     list->setGraphicsPushConstants(0, push, 0, sizeof(push));
-    list->drawInstanced(3, 1, 0, 0);
+    DrawInstanced(list, 3, 1, 0, 0);
     if (dumping && dump_small_readback && dump_small.size() < kSmallSlots) {
       // Centre texels of the packed word, to compare the stencil byte with the emulator's.
       uint32_t bw = std::min(dw, 4u), bh = std::min(dh, 4u), bx = (dw - bw) / 2, by = (dh - bh) / 2;
@@ -6981,7 +7092,7 @@ struct Backend::Impl {
     bound_fb = nullptr;
     list->setComputePipelineLayout(memory_layout.get());
     list->setPipeline(memory_pipeline.get());
-    list->setComputeDescriptorSet(texture_set.get(), 0);
+    list->setComputeDescriptorSet(BoundTextures(), 0);
     const uint32_t tw = tile_w ? tile_w : r.width, th = tile_h ? tile_h : r.height;
     uint32_t push[13] = {r.descriptor, r.width, r.height, g.pitch, uint32_t(gpu), uint32_t(gpu >> 32), g.bpp_log2,
                          g.mode | g.endian << 8 | uint32_t(g.linear) << 16, std::bit_cast<uint32_t>(r.scale),
@@ -7081,6 +7192,7 @@ struct Backend::Impl {
   // Per-frame state of a frame in flight (see Backend::BeginFrame). The members above are the
   // state of the frame being recorded; EndFrame parks them here until the slot's fence passed.
   struct Parked {
+    OldSets old_sets;
     UploadRing upload;
     std::vector<uint32_t> pending_free_descriptors;
     std::vector<std::unique_ptr<RenderTexture>> dead_textures;
@@ -7096,6 +7208,7 @@ struct Backend::Impl {
   bool slot_targets = false;
 
   void SwapFrameState(Parked& p) {
+    std::swap(old_sets, p.old_sets);
     std::swap(upload, p.upload);
     std::swap(pending_free_descriptors, p.pending_free_descriptors);
     std::swap(dead_textures, p.dead_textures);
@@ -7344,7 +7457,7 @@ struct Backend::Impl {
       }
       desc.depthTargetFormat = key.depth;
       desc.multisampling = RenderMultisampling(SampleCount(key.samples));
-      pipeline = device->createGraphicsPipeline(desc);
+      pipeline = CreateGraphicsPipeline(device, desc);
       if (!pipeline) {
         REXLOG_WARN("[native] in-pass resolve pipeline failed ({} targets, source {}): resolves copy in passes", n, k);
         fetch_resolves = false;
@@ -7368,7 +7481,7 @@ struct Backend::Impl {
     list->setViewports(vps, std::max(n, 1u));
     list->setScissors(scs, std::max(n, 1u));
     const uint32_t passes_before = plume::g_statRenderPasses;
-    list->drawInstanced(3, 1, 0, 0);
+    DrawInstanced(list, 3, 1, 0, 0);
     fetch_restarted = plume::g_statRenderPasses != passes_before;
     if (fetch_restarted) stat_fetch_restarted++;
     // The pass goes on (the guest often draws on into the source): the barrier that makes the
@@ -7407,7 +7520,7 @@ struct Backend::Impl {
     bound_fb = nullptr;
     list->setComputePipelineLayout(compute_resolve_layout.get());
     list->setPipeline(compute_resolve_pipeline.get());
-    list->setComputeDescriptorSet(texture_set.get(), 0);
+    list->setComputeDescriptorSet(BoundTextures(), 0);
     list->setComputeDescriptorSet(fetch_dest_set.get(), 1);
     struct {
       uint32_t source, dest;
@@ -7762,8 +7875,8 @@ struct Backend::Impl {
         rtrace("shader-blit-draw");
       } else {
       list->setPipeline(resolve_pipeline);
-      list->setGraphicsDescriptorSet(texture_set.get(), 0);
-      list->setGraphicsDescriptorSet(sampler_set.get(), 1);
+      list->setGraphicsDescriptorSet(BoundTextures(), 0);
+      list->setGraphicsDescriptorSet(BoundSamplers(), 1);
     if (RenderDescriptorSet* ring = RingSet()) list->setGraphicsDescriptorSet(ring, 2);
       float scale = (IsFixed16(src->format) ? 32.0f : 1.0f) / (IsFixed16(dst_format) ? 32.0f : 1.0f);
       // Not applied: D3DRESOLVE_EXPONENTBIAS (flags bits 26-31, e.g. 0xEC000000 = -5). GTA V sets -5
@@ -7786,8 +7899,18 @@ struct Backend::Impl {
         std::memcpy(&push[9], &dv, 4);
       }
       list->setGraphicsPushConstants(0, push, 0, sizeof(push));
-      rtrace("shader-pre-draw");
-      list->drawInstanced(3, 1, 0, 0);
+      {
+        auto lock = MaliDrawLock();
+        if (rtrace_on) {
+          std::fprintf(stderr, "[gr52] guest=%llu backend=%llu src=%u dst=%u free=%u pending=%zu active=%u "
+                               "bound_writes=%u snapshots=%zu\n",
+                       (unsigned long long)f.index, (unsigned long long)frame, src_descriptor, dst.descriptor,
+                       AvailableDescriptors(), pending_pipelines.size(), active_graphics_compiles.load(),
+                       bound_writes, old_sets.size());
+        }
+        rtrace("shader-pre-draw");
+        list->drawInstanced(3, 1, 0, 0);
+      }
       rtrace("shader-post-draw");
       // GTAV_FLUSH_EVERY_RESOLVE=1: end+submit+wait after every resolve draw. The last logged
       // resolve before a hang/fault is then the faulting one (the burst batches hundreds of
@@ -8141,7 +8264,7 @@ RenderTexture* Backend::Execute(const FramePacket& f, RenderCommandList* list, u
   if (s.converter_pool) s.converter_pool->Finish();  // the frame's vertex data is in upload memory
   const bool lost = s.lost_pipeline || s.lost_vs || s.lost_ps;
   if (lost)
-    REXLOG_INFO("[native] frame {} lost draws: {} pipelines compiling, {} vertex / {} pixel shaders not ready; first: {}",
+    REXLOG_INFO("[native] frame {} lost draws: {} waiting for pipelines, {} vertex / {} pixel shaders not ready; first: {}",
                 f.index, s.lost_pipeline, s.lost_vs, s.lost_ps, s.lost_first);
   s.lost_pipeline = s.lost_vs = s.lost_ps = 0;
   s.pipeline_wait_ms = 0;
@@ -8335,6 +8458,10 @@ void Backend::BeginFrame(uint32_t slot) {
   impl_->slot_targets = REXCVAR_GET(gtav_native_slot_targets);  // live; EndFrame swaps the same way
   impl_->upload_bytes_frame = 0;
   impl_->SwapFrameState(impl_->parked[slot]);
+  impl_->bound_writes = 0;
+  // With one frame in flight the previous fence has passed. With multiple
+  // slots keep the bound flags conservative until a fresh set is allocated.
+  if (Backend::kFramesInFlight == 1) impl_->textures_bound = impl_->samplers_bound = false;
 }
 
 void Backend::EndFrame(uint32_t slot) { impl_->SwapFrameState(impl_->parked[slot]); }
@@ -8447,6 +8574,21 @@ void Backend::FrameComplete(uint32_t slot) {
     if (d >= kFirstTextureDescriptor) impl_->free_descriptors.push_back(d);
   pending.clear();
   // Views and framebuffers reference their textures: release them first.
+  p.old_sets.clear();
+  if ((impl_->trace_sets || impl_->snapshot_sets) && (!p.dead_views.empty() || !p.dead_textures.empty())) {
+    // Check current bindings only. Historical snapshots have just been released.
+    std::unordered_set<const RenderTextureView*> views;
+    std::unordered_set<const RenderTexture*> textures;
+    for (auto& v : p.dead_views) if (v) views.insert(v.get());
+    for (auto& t : p.dead_textures) if (t) textures.insert(t.get());
+    for (uint32_t i = kFirstTextureDescriptor; i < kTextureDescriptors; ++i) {
+      const auto& b = impl_->images[i];
+      if (!views.count(b.view) && !textures.count(b.texture)) continue;
+      REXLOG_ERROR("[gr52] retiring bound resource backend={} slot={} view={} texture={}",
+                   impl_->frame, i, views.count(b.view), textures.count(b.texture));
+      if (impl_->snapshot_sets) impl_->NullDescriptor(i);
+    }
+  }
   p.dead_framebuffers.clear();
   p.dead_views.clear();
   p.dead_textures.clear();
