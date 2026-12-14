@@ -1,0 +1,15 @@
+--- mesa-26.3.2/meson.build	2026-12-09 17:19:27.000000000 +0300
++++ /home/vasya/mesa/mesa-26.3.2/meson.build	2026-12-14 02:51:30.911931631 +0300
+@@ -1020,10 +1020,11 @@
+   with_drivers_clc = false
+ endif
+ 
++# G350: panvk does not use CLC (its internal shaders go through NIR's SPIR-V frontend), so a cross
++# build can skip CLC/LLVMSPIRVLib entirely. Remove panfrost from the CL list.
+ with_driver_using_cl = [
+   with_gallium_iris, with_gallium_crocus, with_intel_vk, with_intel_hasvk,
+   with_gallium_asahi, with_asahi_vk, with_tools.contains('asahi'),
+-  with_gallium_panfrost, with_panfrost_vk,
+   with_gallium_rusticl,
+   with_nouveau_vk, with_imagination_vk,
+   with_kosmickrisp_vk,
