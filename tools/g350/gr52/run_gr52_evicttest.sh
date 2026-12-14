@@ -1,16 +1,16 @@
 #!/bin/sh
 # GR52 MINI (RK3562 / Mali-G52, vendor blob g29p1-12eac0) test run.
-# Same as run_gr52_bda_nodepth.sh but with cache eviction ENABLED (no GTAV_NATIVE_NO_EVICT),
-# to check whether the libmali vkCmdDraw SIGSEGV at resolve calls is caused by the texture
-# descriptor heap filling up (kTextureDescriptors = 256; AllocDescriptor returns kOverflow=3).
+# Trace resolves with eviction enabled and 32 slots reserved for render surfaces.
 BASE=/storage/roms/gtav
 CAND=$BASE/runtime_candidate27
 SPIRV=$BASE/spirv_bda
 USER=$BASE/data/user
 export XDG_RUNTIME_DIR=/var/run/0-runtime-dir WAYLAND_DISPLAY=wayland-1 SDL_VIDEODRIVER=wayland
 
-for p in $(pgrep -f gtav_fast_candidate); do kill -9 $p 2>/dev/null; done
-sleep 2
+if pgrep -f '(^|/)gtav_fast_candidate( |$)' >/dev/null; then
+  echo "gtav_fast_candidate already running" >&2
+  exit 1
+fi
 
 mkdir -p "$USER/B13EBABEBABEBABE" "$BASE/logs"
 mountpoint -q "$USER/B13EBABEBABEBABE" 2>/dev/null || mount --bind "$USER/0000000000000000" "$USER/B13EBABEBABEBABE" 2>/dev/null
@@ -22,11 +22,15 @@ export VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/mali.json
 export PLUME_NO_PIPELINE_CACHE=1 PLUME_NO_PIPELINE_CACHE_SEED=1
 export GTAV_NATIVE_SKIP_DEPTH_RESOLVES=1
 export GTAV_RESOLVE_TRACE=1
-# NOTE: no GTAV_NATIVE_NO_EVICT here (eviction on).
+unset GTAV_NATIVE_NO_EVICT
+export GTAV_GR52_RESERVE_TARGETS=1
 cd "$CAND" || exit 1
-F=$BASE/logs/gr52_evicttest.log
-E=$BASE/logs/gr52_evicttest.err
-: > $F; : > $E
+RUN=$BASE/logs/gr52_guard_$(date +%Y%m%d_%H%M%S)_$$
+F=$RUN.log
+E=$RUN.err
+echo "log=$F stderr=$E"
+mkdir -p "$CAND/logs" || exit 1
+shot=0
 setsid ./gtav_fast_candidate --game_data_root=$BASE/data/game --update_data_root=$BASE/data/update \
   --user_data_root=$USER --gpu_plugin=xenos --headless=true --gtav_native=on \
   --gpu_skip_rendering=true --vulkan_skip_rendering_small_shared_memory=true \
@@ -46,7 +50,10 @@ while [ $i -lt 1800 ]; do
   sleep 20; i=$((i+20))
   kill -0 $P 2>/dev/null || { echo "DIED t=$i"; break; }
   FR=$(grep -a 'replay frame' $F | tail -1 | sed -n 's/.*replay frame \([0-9]*\).*/\1/p')
+  if [ "$shot" = 0 ] && [ "${FR:-0}" -ge 1800 ]; then
+    touch "$CAND/logs/shot_request" && shot=1
+  fi
   AV=$(grep MemAvailable /proc/meminfo | awk '{print $2}')
-  echo "t=$i frame=$FR avail=${AV}kB" >> $BASE/logs/gr52_evicttest_trim.log
+  echo "t=$i frame=$FR avail=${AV}kB" >> "$RUN.trim"
 done
 echo TRIM_DONE

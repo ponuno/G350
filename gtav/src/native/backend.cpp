@@ -502,13 +502,12 @@ uint32_t DiagFor(uint64_t vs_hash, uint64_t ps_hash) {
 }
 
 // Mali-G31 (and mobile GPUs in general) allows at most 256 sampled images per shader stage, so the
-// bindless texture heap is capped at 128 slots (and 32 samplers) instead of the desktop 32768/1024.
+// bindless texture heap is capped at 256 slots (and 32 samplers) instead of the desktop 32768/1024.
 // G350: 64 overflowed during the world-transition burst (49+ textures live at once), leaving
 // resources on kOverflow whose sampling faults the GPU (DATA_INVALID_FAULT). 256 = the stage limit.
 constexpr uint32_t kTextureDescriptors = 256;
 constexpr uint32_t kSamplerDescriptors = 32;
-// kOverflow: where a resource goes when the heap is full even after evicting (never sampled on
-// purpose; it used to land on kNull2D, so every "no texture" slot showed the newest texture).
+// Slot 3 permanently references the null 2D view. No resource owns it, even on overflow.
 constexpr uint32_t kNull2D = 0, kNull3D = 1, kNullCube = 2, kOverflow = 3, kFirstTextureDescriptor = 4;
 // Smaller chunks on the phone: three frames in flight each kept 64 MB chunks mostly empty.
 // The G350 has 1 GB of RAM in total, so it takes the phone's smaller chunk as well: three 64 MB
@@ -2395,7 +2394,7 @@ struct Backend::Impl {
       return false;
     }
     t.descriptor = d;
-    texture_set->setTexture(d, t.texture.get(), RenderTextureLayout::SHADER_READ, t.view.get());
+    BindTexture(d, t.texture.get(), RenderTextureLayout::SHADER_READ, t.view.get());
     static uint32_t logged_ok = 0;
     if (logged_ok++ < 4)
       REXLOG_INFO("[native] target descriptor: {} for {}x{} fmt {}", d, t.width, t.height, uint32_t(t.format));
@@ -2547,7 +2546,7 @@ struct Backend::Impl {
                                                                      RenderFormat::R8G8B8A8_UNORM));
       menu_font_view = menu_font->createTextureView(RenderTextureViewDesc::Texture2D(RenderFormat::R8G8B8A8_UNORM));
       menu_font_descriptor = AllocDescriptor();
-      texture_set->setTexture(menu_font_descriptor, menu_font.get(), RenderTextureLayout::SHADER_READ,
+      BindTexture(menu_font_descriptor, menu_font.get(), RenderTextureLayout::SHADER_READ,
                               menu_font_view.get());
       uint64_t size = uint64_t(fw) * uint64_t(fh) * 4;
       auto staging = upload.Allocate(size, 512);
@@ -3005,7 +3004,7 @@ struct Backend::Impl {
   void EvictTextures() {
     if (std::getenv("GTAV_NATIVE_NO_EVICT") != nullptr) return;  // see EvictTargets
     EvictTexturesOverBudget();
-    auto available = [&] { return kTextureDescriptors - next_descriptor + uint32_t(free_descriptors.size()); };
+    auto available = [&] { return AvailableDescriptors(); };
     if (available() >= kTextureDescriptors / 4) return;
     constexpr uint64_t kMinIdleFrames = 600;
     std::vector<std::pair<uint64_t, uint64_t>> idle;  // used_frame, key
@@ -3067,6 +3066,15 @@ struct Backend::Impl {
                 released2, freed2, available(), textures.size());
   }
 
+  void BindTexture(uint32_t slot, RenderTexture* texture, RenderTextureLayout layout, RenderTextureView* view) {
+    if (slot < kFirstTextureDescriptor || slot >= kTextureDescriptors) return;
+    texture_set->setTexture(slot, texture, layout, view);
+  }
+
+  uint32_t AvailableDescriptors() const {
+    return kTextureDescriptors - next_descriptor + uint32_t(free_descriptors.size());
+  }
+
   uint32_t AllocDescriptor() {
     if (!free_descriptors.empty()) {
       uint32_t d = free_descriptors.back();
@@ -3075,7 +3083,8 @@ struct Backend::Impl {
     }
     if (next_descriptor < kTextureDescriptors) return next_descriptor++;
     if (descriptor_overflow_logged++ < 8)
-      REXLOG_WARN("[native] texture descriptor heap full ({} cached textures); resource left unbound", textures.size());
+      REXLOG_WARN("[native] texture descriptor heap full at frame {} ({} cached textures), using null view",
+                  (unsigned long long)frame, textures.size());
     return kOverflow;
   }
 
@@ -3390,11 +3399,9 @@ struct Backend::Impl {
       texture_set->setTexture(uint32_t(i), null_textures[i].get(), RenderTextureLayout::SHADER_READ,
                               null_views[i].get());
     }
-    texture_set->setTexture(kOverflow, null_textures[0].get(), RenderTextureLayout::SHADER_READ, null_views[0].get());
-    if (std::getenv("GTAV_NULL_TEXTURES") != nullptr) {
-      for (uint32_t i = 0; i < kTextureDescriptors; i++)
-        texture_set->setTexture(i, null_textures[0].get(), RenderTextureLayout::SHADER_READ, null_views[0].get());
-    }
+    // Fixed-size bindings on GR52 lack PARTIALLY_BOUND. Keep every unused entry valid.
+    for (uint32_t i = kOverflow; i < kTextureDescriptors; ++i)
+      texture_set->setTexture(i, null_textures[0].get(), RenderTextureLayout::SHADER_READ, null_views[0].get());
     writeback_resolves = REXCVAR_GET(gtav_native) == "on";
     if (writeback_resolves)
       for (auto& pool : query_pools) pool = device->createOcclusionQueryPool(kMaxQueries);
@@ -3405,9 +3412,8 @@ struct Backend::Impl {
     RenderSamplerDesc linear;
     linear.addressU = linear.addressV = linear.addressW = RenderTextureAddressMode::CLAMP;
     blit_sampler = Sampler(linear);
-    if (std::getenv("GTAV_NULL_TEXTURES") != nullptr)
-      for (uint32_t i = 0; i < kSamplerDescriptors; i++)
-        sampler_set->setSampler(i, sampler_objects[blit_sampler].get());
+    for (uint32_t i = 0; i < kSamplerDescriptors; ++i)
+      sampler_set->setSampler(i, sampler_objects[blit_sampler].get());
     blit_vs = device->createShader(g_native_blit_vs, sizeof(g_native_blit_vs), "VSMain", RenderShaderFormat::SPIRV);
     blit_ps = device->createShader(g_native_blit_ps, sizeof(g_native_blit_ps), "PSMain", RenderShaderFormat::SPIRV);
     rectlist_gs = device->createShader(g_native_rectlist_gs, sizeof(g_native_rectlist_gs), "main",
@@ -3556,7 +3562,7 @@ struct Backend::Impl {
   // vkCmdDraw reads the bound set's slots and dereferencing a destroyed view segfaults it.
   void NullDescriptor(uint32_t d) {
     if (d < kFirstTextureDescriptor) return;
-    texture_set->setTexture(d, null_textures[0].get(), RenderTextureLayout::SHADER_READ, null_views[0].get());
+    BindTexture(d, null_textures[0].get(), RenderTextureLayout::SHADER_READ, null_views[0].get());
   }
 
   uint32_t Sampler(const RenderSamplerDesc& desc) {
@@ -3818,12 +3824,12 @@ struct Backend::Impl {
     if (msaa == 0) {  // sampled by resolves (depth through its depth aspect)
       t.view = t.texture->createTextureView(RenderTextureViewDesc::Texture2D(t.format));
       t.descriptor = AllocDescriptor();
-      texture_set->setTexture(t.descriptor, t.texture.get(),
+      BindTexture(t.descriptor, t.texture.get(),
                               depth ? RenderTextureLayout::DEPTH_READ : RenderTextureLayout::SHADER_READ, t.view.get());
       if (depth) {
         t.stencil_view = t.texture->createTextureView(RenderTextureViewDesc::Texture2D(RenderFormat::R8_UINT));
         t.stencil_descriptor = AllocDescriptor();
-        texture_set->setTexture(t.stencil_descriptor, t.texture.get(), RenderTextureLayout::DEPTH_READ,
+        BindTexture(t.stencil_descriptor, t.texture.get(), RenderTextureLayout::DEPTH_READ,
                                 t.stencil_view.get());
       }
     }
@@ -3912,7 +3918,7 @@ struct Backend::Impl {
     ResolveCurrent(base & 0x1FFFFFFF);  // forgets a resolve the CPU overwrote since
     if (dim == 3) {  // cube: only resolved (render-to-cube) textures so far
       ResolvedTexture* r = LatestResolved(base & 0x1FFFFFFF, false);
-      if (!r || !r->cube_descriptor) return kNullCube;
+      if (!r || r->cube_descriptor < kFirstTextureDescriptor) return kNullCube;
       Transition(list, r->texture.get(), RenderTextureLayout::SHADER_READ);
       return r->cube_descriptor;
     }
@@ -3956,6 +3962,21 @@ struct Backend::Impl {
       return r->descriptor;
     }
     uint64_t key = Hash(words, 24);
+    // Leave room for targets and resolves during a streaming burst. Look up existing
+    // entries first so pressure never hides a resident texture or caches a failed upload.
+    static const uint32_t reserve = std::getenv("GTAV_GR52_RESERVE_TARGETS") ? 32u : 0u;
+    if (AvailableDescriptors() <= reserve) {
+      auto it = textures.find(key);
+      if (it == textures.end() || it->second.descriptor < kFirstTextureDescriptor) {
+        static uint64_t last_warning = ~0ull;
+        if (last_warning != frame) {
+          last_warning = frame;
+          REXLOG_WARN("[native] texture upload deferred at frame {} ({} free descriptors, {} reserved)",
+                      (unsigned long long)frame, AvailableDescriptors(), reserve);
+        }
+        return dim == 2 ? kNull3D : kNull2D;
+      }
+    }
     auto& t = textures[key];
     t.used_frame = frame;
     tprof.lookups++;
@@ -4098,6 +4119,9 @@ struct Backend::Impl {
                   dec.width, dec.height, words[1] & 0x3F, frame);
     }
     if (t.texture) {  // content changed: a fresh texture, never rewrite one an in-flight frame may sample
+      // Upload throttling or OOM can return before the replacement view is bound.
+      // Never leave the retired view in the set past its fence.
+      NullDescriptor(t.descriptor);
       dead_textures.push_back(std::move(t.texture));
       dead_views.push_back(std::move(t.view));
     }
@@ -4149,7 +4173,7 @@ struct Backend::Impl {
         return dim == 2 ? kNull3D : kNull2D;
       }
       if (t.descriptor < kFirstTextureDescriptor) t.descriptor = AllocDescriptor();
-      texture_set->setTexture(t.descriptor, t.texture.get(), RenderTextureLayout::SHADER_READ, t.view.get());
+      BindTexture(t.descriptor, t.texture.get(), RenderTextureLayout::SHADER_READ, t.view.get());
     }
     auto staging = upload.Allocate(dec.data.size(), 512);
     if (!staging.cpu) {
@@ -6805,7 +6829,7 @@ struct Backend::Impl {
       dst.scale = s;
       ZeroTexture(list, dst.texture.get(), dst.format, Sz(dw, s), Sz(dh, s));
       dst.descriptor = AllocDescriptor();
-      texture_set->setTexture(dst.descriptor, dst.texture.get(), RenderTextureLayout::SHADER_READ, dst.view.get());
+      BindTexture(dst.descriptor, dst.texture.get(), RenderTextureLayout::SHADER_READ, dst.view.get());
     }
     Transition(list, src->texture.get(), RenderTextureLayout::DEPTH_READ);
     Transition(list, dst.texture.get(), RenderTextureLayout::COLOR_WRITE);
@@ -6902,7 +6926,7 @@ struct Backend::Impl {
       u.texture = device->createTexture(RenderTextureDesc::Texture2D(w, h, 1, r.format));
       u.view = u.texture->createTextureView(RenderTextureViewDesc::Texture2D(r.format));
       u.descriptor = AllocDescriptor();
-      texture_set->setTexture(u.descriptor, u.texture.get(), RenderTextureLayout::SHADER_READ, u.view.get());
+      BindTexture(u.descriptor, u.texture.get(), RenderTextureLayout::SHADER_READ, u.view.get());
       u.width = w, u.height = h, u.format = r.format;
     }
     u.pitch = pitch;
@@ -7222,7 +7246,7 @@ struct Backend::Impl {
       t.texture = device->createTexture(RenderTextureDesc::ColorTarget(t.width, t.height, t.format));
       t.view = t.texture->createTextureView(RenderTextureViewDesc::Texture2D(t.format));
       t.descriptor = AllocDescriptor();
-      texture_set->setTexture(t.descriptor, t.texture.get(), RenderTextureLayout::SHADER_READ, t.view.get());
+      BindTexture(t.descriptor, t.texture.get(), RenderTextureLayout::SHADER_READ, t.view.get());
     }
     return t;
   }
@@ -7431,13 +7455,14 @@ struct Backend::Impl {
     if (!held || held_width != front.width || held_height != front.height || held_format != front.format) {
       if (held) {
         layouts.erase(held.get());
+        dead_views.push_back(std::move(held_view));
         dead_textures.push_back(std::move(held));
       }
       held = device->createTexture(
           RenderTextureDesc::Texture2D(Sz(front.width, front.scale), Sz(front.height, front.scale), 1, front.format));
       held_view = held->createTextureView(RenderTextureViewDesc::Texture2D(front.format));
       if (!held_descriptor) held_descriptor = AllocDescriptor();
-      texture_set->setTexture(held_descriptor, held.get(), RenderTextureLayout::SHADER_READ, held_view.get());
+      BindTexture(held_descriptor, held.get(), RenderTextureLayout::SHADER_READ, held_view.get());
       held_width = front.width, held_height = front.height, held_format = front.format;
     }
     Transition(list, front.texture.get(), RenderTextureLayout::COPY_SOURCE);
@@ -7575,7 +7600,7 @@ struct Backend::Impl {
       if (cube) {
         dst.cube_view = dst.texture->createTextureView(RenderTextureViewDesc::TextureCube(dst_format));
         dst.cube_descriptor = AllocDescriptor();
-        texture_set->setTexture(dst.cube_descriptor, dst.texture.get(), RenderTextureLayout::SHADER_READ,
+        BindTexture(dst.cube_descriptor, dst.texture.get(), RenderTextureLayout::SHADER_READ,
                                 dst.cube_view.get());
       }
       dst.render_target = shader_copy;
@@ -7593,7 +7618,7 @@ struct Backend::Impl {
       dst.scale = s;
       ZeroTexture(list, dst.texture.get(), dst_format, Sz(dw, s), Sz(dh, s), mips, layers);
       dst.descriptor = AllocDescriptor();
-      texture_set->setTexture(dst.descriptor, dst.texture.get(), RenderTextureLayout::SHADER_READ, dst.view.get());
+      BindTexture(dst.descriptor, dst.texture.get(), RenderTextureLayout::SHADER_READ, dst.view.get());
     }
     uint32_t x1 = 0, y1 = 0, x2 = std::min(dw, src->width), y2 = std::min(dh, src->height);
     if (rc.has_rect) {
@@ -7952,6 +7977,23 @@ RenderTexture* Backend::Execute(const FramePacket& f, RenderCommandList* list, u
   s.cooldown_descriptors.clear();
   s.EvictTextures();
   s.EvictTargets();
+  // Recover persistent render surfaces after a burst. Only retry overflow slots,
+  // never change a real index or reuse a descriptor still awaiting retirement.
+  if (s.descriptor_overflow_logged && s.AvailableDescriptors()) {
+    auto retry = [&](uint32_t& slot, auto& t, auto& view, RenderTextureLayout layout) {
+      if (slot != kOverflow || !t.texture || !view || !s.AvailableDescriptors()) return;
+      slot = s.AllocDescriptor();
+      s.BindTexture(slot, t.texture.get(), layout, view.get());
+    };
+    for (auto& [key, t] : s.targets) {
+      retry(t.descriptor, t, t.view, t.depth ? RenderTextureLayout::DEPTH_READ : RenderTextureLayout::SHADER_READ);
+      retry(t.stencil_descriptor, t, t.stencil_view, RenderTextureLayout::DEPTH_READ);
+    }
+    for (auto& [key, t] : s.resolved) {
+      retry(t.descriptor, t, t.view, RenderTextureLayout::SHADER_READ);
+      retry(t.cube_descriptor, t, t.cube_view, RenderTextureLayout::SHADER_READ);
+    }
+  }
   s.EvictRectCache();
   s.InvalidateDrawState();
   s.prof = {};
@@ -8123,7 +8165,8 @@ RenderTexture* Backend::Execute(const FramePacket& f, RenderCommandList* list, u
                 "{} targets, {} resolve targets, descriptors {} used / {} free, {} textures cached, rss {} MB, avail {} MB, "
                 "heap {} MB live / {} MB arena",
                 f.index, s.stat_draws, s.stat_skipped, s.stat_pipelines_created, s.pipelines.size(), s.stat_textures,
-                s.targets.size(), s.resolved.size(), s.next_descriptor, s.free_descriptors.size(), s.textures.size(),
+                s.targets.size(), s.resolved.size(), kTextureDescriptors - s.AvailableDescriptors(),
+                s.AvailableDescriptors(), s.textures.size(),
                 rss_kb >> 10, avail_mb, heap_live_mb, heap_arena_mb);
   }
   if (g_last_draws_on) {
