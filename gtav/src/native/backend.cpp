@@ -1187,6 +1187,18 @@ struct PipelineJob {
   std::atomic<bool> done{false};
 };
 
+static void DumpPipelineDesc(const char* tag, const RenderGraphicsPipelineDesc& d) {
+  const uint8_t* p = reinterpret_cast<const uint8_t*>(&d);
+  std::fprintf(stderr, "[native] DESC %s len=%zu:", tag, sizeof(d));
+  for (size_t i = 0; i + 4 <= sizeof(d); i += 4) {
+    uint32_t v = 0;
+    std::memcpy(&v, p + i, 4);
+    std::fprintf(stderr, " %08X", v);
+  }
+  std::fprintf(stderr, "\n");
+  std::fflush(stderr);
+}
+
 class PipelineCompiler {
  public:
   void Enqueue(RenderDevice* device, std::shared_ptr<PipelineJob> job) {
@@ -1230,7 +1242,38 @@ class PipelineCompiler {
         REXLOG_INFO("[native] pipedbg compiling vs {:016X} ps {:016X} rt {}", job->vs_hash, job->ps_hash,
                     uint32_t(job->desc.renderTargetFormat[0]));
       }
+      if (std::getenv("GTAV_SHADER_TRACE")) {
+        std::fprintf(stderr, "[native] pipe-compile vs %016llX ps %016llX\n",
+                     (unsigned long long)job->vs_hash, (unsigned long long)job->ps_hash);
+        const auto& d = job->desc;
+        std::fprintf(stderr, "[native]   desc rt=%u fmt=%d,%d,%d,%d depthFmt=%d msaa=%u topo=%d cull=%d "
+                     "blend0=%d src=%d dst=%d op=%d srca=%d dsta=%d opa=%d wm=%u\n",
+                     d.renderTargetCount, int(d.renderTargetFormat[0]), int(d.renderTargetFormat[1]),
+                     int(d.renderTargetFormat[2]), int(d.renderTargetFormat[3]), int(d.depthTargetFormat),
+                     uint32_t(d.multisampling.sampleCount), int(d.primitiveTopology), int(d.cullMode),
+                     int(d.renderTargetBlend[0].blendEnabled), int(d.renderTargetBlend[0].srcBlend),
+                     int(d.renderTargetBlend[0].dstBlend), int(d.renderTargetBlend[0].blendOp),
+                     int(d.renderTargetBlend[0].srcBlendAlpha), int(d.renderTargetBlend[0].dstBlendAlpha),
+                     int(d.renderTargetBlend[0].blendOpAlpha), uint32_t(d.renderTargetBlend[0].renderTargetWriteMask));
+        for (uint32_t i = 0; i < d.inputElementsCount && i < 20; i++)
+          std::fprintf(stderr, "[native]   elem %u sem=%s idx=%u loc=%u fmt=%d off=%u slot=%u\n", i,
+                       d.inputElements[i].semanticName ? d.inputElements[i].semanticName : "?",
+                       d.inputElements[i].semanticIndex, d.inputElements[i].location,
+                       int(d.inputElements[i].format),
+                       d.inputElements[i].alignedByteOffset, d.inputElements[i].slotIndex);
+        for (uint32_t i = 0; i < d.inputSlotsCount && i < 4; i++)
+          std::fprintf(stderr, "[native]   slot %u idx=%u stride=%u class=%u\n", i, d.inputSlots[i].index,
+                       d.inputSlots[i].stride, uint32_t(d.inputSlots[i].classification));
+        DumpPipelineDesc("real", d);
+        std::fflush(stderr);
+      }
       job->result = device->createGraphicsPipeline(job->desc);
+      if (std::getenv("GTAV_SHADER_TRACE")) {
+        std::fprintf(stderr, "[native] pipe-compiled vs %016llX ps %016llX -> %d\n",
+                     (unsigned long long)job->vs_hash, (unsigned long long)job->ps_hash,
+                     job->result != nullptr);
+        std::fflush(stderr);
+      }
       job->done.store(true, std::memory_order_release);
       double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
       {
@@ -1506,7 +1549,21 @@ class PipelineWarmer {
         RenderSpecConstant specs[2];
         desc.specConstantsCount = SpecConstants(spec.value, specs);
         desc.specConstants = specs;
+        static const bool trace_shaders = std::getenv("GTAV_SHADER_TRACE") != nullptr;
+        if (trace_shaders) {
+          REXLOG_INFO("[native] compile pipeline vs {:016X} ps {:016X}", rec->vs, rec->ps);
+          std::fprintf(stderr, "[native] compile pipeline vs %016llX ps %016llX\n",
+                       (unsigned long long)rec->vs, (unsigned long long)rec->ps);
+          std::fflush(stderr);
+        }
         pipeline = device_->createGraphicsPipeline(desc);
+        if (trace_shaders) {
+          REXLOG_INFO("[native] compiled pipeline vs {:016X} ps {:016X} -> {}", rec->vs, rec->ps,
+                      pipeline != nullptr);
+          std::fprintf(stderr, "[native] compiled pipeline vs %016llX ps %016llX -> %d\n",
+                       (unsigned long long)rec->vs, (unsigned long long)rec->ps, pipeline != nullptr);
+          std::fflush(stderr);
+        }
       }
       {
         std::lock_guard lock(mutex_);
@@ -3237,7 +3294,9 @@ struct Backend::Impl {
           d.inputSlotsCount = elements.empty() ? 0 : (dummy_stream ? 2 : 1);
           d.primitiveTopology = RenderPrimitiveTopology(5);
           d.cullMode = RenderCullMode(1);
-          d.specConstantsCount = SpecConstants(2, test_specs);
+          uint32_t test_spec = 2;
+          if (const char* ts = std::getenv("GTAV_TEST_SPEC")) test_spec = uint32_t(std::atoi(ts));
+          d.specConstantsCount = SpecConstants(test_spec, test_specs);
           d.specConstants = test_specs;
           d.renderTargetCount = 1;
           d.renderTargetFormat[0] = RenderFormat::R16G16B16A16_FLOAT;
@@ -3245,16 +3304,68 @@ struct Backend::Impl {
           auto pipeline = device->createGraphicsPipeline(d);
           return pipeline != nullptr;
         };
-        REXLOG_INFO("[native] test pipeline base layout: full+copy={} full+blend={} small+copy={}",
-                    make_test(true, false, layout.get()), make_test(true, true, layout.get()),
-                    make_test(false, false, layout.get()));
-        if (layout_ssbo)
-          REXLOG_INFO("[native] test pipeline ssbo layout: full+copy={} full+blend={} small+copy={}",
-                      make_test(true, false, layout_ssbo.get()), make_test(true, true, layout_ssbo.get()),
-                      make_test(false, false, layout_ssbo.get()));
-        REXLOG_INFO("[native] test pipeline no-inputs: base={} ssbo={}",
-                    make_test(false, false, layout.get(), true),
-                    layout_ssbo ? make_test(false, false, layout_ssbo.get(), true) : false);
+        if (!std::getenv("GTAV_TEST_SKIP_SIMPLE")) {
+          REXLOG_INFO("[native] test pipeline base layout: full+copy={} full+blend={} small+copy={}",
+                      make_test(true, false, layout.get()), make_test(true, true, layout.get()),
+                      make_test(false, false, layout.get()));
+          if (layout_ssbo)
+            REXLOG_INFO("[native] test pipeline ssbo layout: full+copy={} full+blend={} small+copy={}",
+                        make_test(true, false, layout_ssbo.get()), make_test(true, true, layout_ssbo.get()),
+                        make_test(false, false, layout_ssbo.get()));
+          REXLOG_INFO("[native] test pipeline no-inputs: base={} ssbo={}",
+                      make_test(false, false, layout.get(), true),
+                      layout_ssbo ? make_test(false, false, layout_ssbo.get(), true) : false);
+        }
+        if (std::getenv("GTAV_TEST_REALDESC")) {
+          std::vector<RenderInputElement> re;
+          re.emplace_back("POSITION", 0, 0, RenderFormat::R32G32B32_FLOAT, 0, 0);
+          re.emplace_back("NORMAL", 0, 1, RenderFormat::R32G32B32_FLOAT, 0, 12);
+          re.emplace_back("COLOR", 0, 12, RenderFormat::B8G8R8A8_UNORM, 0, 24);
+          re.emplace_back("TEXCOORD", 0, 4, RenderFormat::R32G32_FLOAT, 0, 28);
+          const uint32_t dlocs[] = {2, 3, 5, 6, 7, 8, 9, 10, 11, 13, 14, 15};
+          for (uint32_t l : dlocs)
+            re.emplace_back("TEXCOORD", 31, l, RenderFormat::R32G32B32A32_FLOAT, 15, 0);
+          RenderInputSlot rs[2] = {RenderInputSlot(0, 36), RenderInputSlot(15, 16)};
+          RenderGraphicsPipelineDesc rd;
+          rd.pipelineLayout = layout.get();
+          rd.vertexShader = test_vs.get();
+          rd.pixelShader = test_ps.get();
+          rd.inputElements = re.data();
+          rd.inputElementsCount = uint32_t(re.size());
+          rd.inputSlots = rs;
+          rd.inputSlotsCount = 2;
+          rd.primitiveTopology = RenderPrimitiveTopology(5);
+          rd.cullMode = RenderCullMode(1);
+          RenderSpecConstant rspecs[2];
+          rd.specConstantsCount = SpecConstants(0, rspecs);
+          rd.specConstants = rspecs;
+          rd.renderTargetCount = 1;
+          rd.renderTargetFormat[0] = RenderFormat::R16G16B16A16_FLOAT;
+          rd.renderTargetBlend[0].blendEnabled = true;
+          rd.renderTargetBlend[0].srcBlend = RenderBlend::SRC_ALPHA;
+          rd.renderTargetBlend[0].dstBlend = RenderBlend::INV_SRC_ALPHA;
+          rd.renderTargetBlend[0].blendOp = RenderBlendOperation::ADD;
+          rd.renderTargetBlend[0].srcBlendAlpha = RenderBlend::SRC_ALPHA;
+          rd.renderTargetBlend[0].dstBlendAlpha = RenderBlend::INV_SRC_ALPHA;
+          rd.renderTargetBlend[0].blendOpAlpha = RenderBlendOperation::ADD;
+          rd.renderTargetBlend[0].renderTargetWriteMask = 15;
+          rd.depthClipEnabled = true;
+          rd.depthFunction = RenderComparisonFunction::ALWAYS;
+          rd.frontFace = RenderFrontFace::COUNTER_CLOCKWISE;
+          DumpPipelineDesc("test", rd);
+          if (std::getenv("GTAV_TEST_THREAD")) {
+            std::atomic<int> ok{0};
+            std::thread th([&] {
+              auto p = device->createGraphicsPipeline(rd);
+              ok.store(p != nullptr);
+            });
+            th.join();
+            REXLOG_INFO("[native] test pipeline realdesc-thread: {}", ok.load() != 0);
+          } else {
+            auto rp = device->createGraphicsPipeline(rd);
+            REXLOG_INFO("[native] test pipeline realdesc: {}", rp != nullptr);
+          }
+        }
       }
     }
 
@@ -4711,7 +4822,17 @@ struct Backend::Impl {
       pending_pipelines.erase(key);
       return FinishPipeline(key, std::move(result), vs_hash, ps_hash, desc.renderTargetFormat[0]);
     }
+    if (std::getenv("GTAV_SHADER_TRACE")) {
+      std::fprintf(stderr, "[native] direct-pipeline vs %016llX ps %016llX key %016llX\n",
+                   (unsigned long long)vs_hash, (unsigned long long)ps_hash, (unsigned long long)key);
+      std::fflush(stderr);
+    }
     std::unique_ptr<RenderPipeline> direct_pipeline = device->createGraphicsPipeline(desc);
+    if (std::getenv("GTAV_SHADER_TRACE")) {
+      std::fprintf(stderr, "[native] direct-pipeline done vs %016llX ps %016llX -> %d\n",
+                   (unsigned long long)vs_hash, (unsigned long long)ps_hash, direct_pipeline != nullptr);
+      std::fflush(stderr);
+    }
     {
       static uint32_t desc_logged = 0;
       if (!direct_pipeline && desc_logged < 24) {

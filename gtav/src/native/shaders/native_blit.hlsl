@@ -18,6 +18,14 @@ Texture2D<float4> g_Textures[64] : register(t0, space0);
 Texture2D<uint4> g_UintTextures[64] : register(t0, space0);  // same heap, integer views (stencil)
 SamplerState g_Samplers[32] : register(s0, space1);
 
+// VSMain writes TEXCOORD1 at location 1 (TEXCOORD0 is at location 0). The resolve/depth entry
+// points are compiled on their own, and dxc would assign their only input TEXCOORD1 to location 0:
+// a mismatched interface that the Mali blob rejects with VK_ERROR_INITIALIZATION_FAILED. The
+// struct with an explicit location keeps the fragment input where the vertex shader writes it.
+struct ScreenPosIn {
+    [[vk::location(1)]] float4 screenPos : TEXCOORD1;
+};
+
 void VSMain(uint id : SV_VertexID, out float4 position : SV_Position, out float2 uv : TEXCOORD0,
             out float4 screenPos : TEXCOORD1) {
     uv = float2((id << 1) & 2, id & 2);
@@ -34,7 +42,8 @@ float4 PSMain(float2 uv : TEXCOORD0) : SV_Target {
 
 // Depth resolve: copy depth texels (depth-aspect view of the depth target) into an R32_FLOAT
 // target; the resolve rectangle is the viewport, SourceMinusDest maps it back to the source.
-float PSDepth(float4 screenPos : TEXCOORD1) : SV_Target {
+float PSDepth(ScreenPosIn i) : SV_Target {
+    float4 screenPos = i.screenPos;
     int2 source = int2(screenPos.xy) + g_Push.SourceMinusDest;
     float d = g_Textures[g_Push.TextureIndex].Load(int3(source, 0)).r;
     if (g_Push.Mode == 2) {
@@ -63,7 +72,8 @@ uint Float32To7e3(float f) {
     return ((u + 0x7FFF + ((u >> 16) & 1)) >> 16) & 0x3FF;
 }
 
-float4 PSResolve(float4 screenPos : TEXCOORD1) : SV_Target {
+float4 PSResolve(ScreenPosIn i) : SV_Target {
+    float4 screenPos = i.screenPos;
     // PanVK v7: a resolve draw that reads the builtin SV_Position trips the panfrost tiler
     // (TILE_RANGE_FAULT). Use the interpolated position varying instead, which carries the same
     // pixel-centre coordinates but does not activate that path.
@@ -95,7 +105,8 @@ uint Float32To20e4(float f) {
 // Depth resolve as the raw D24S8 word, for guests that fetch it through an 8888 view: the
 // texel components (x = stencil, y..w = depth bits 0-7, 8-15, 16-23) are written already
 // swizzled ZYXW, the swizzle GTA V samples it with. Mode 1: float24 depth (k_24_8_FLOAT).
-float4 PSDepthPack(float4 screenPos : TEXCOORD1) : SV_Target {
+float4 PSDepthPack(ScreenPosIn i) : SV_Target {
+    float4 screenPos = i.screenPos;
     int2 source = int2(screenPos.xy) + g_Push.SourceMinusDest;
     float depth = g_Textures[g_Push.TextureIndex].Load(int3(source, 0)).r;
     uint stencil = g_UintTextures[g_Push.SamplerIndex].Load(int3(source, 0)).r & 0xFF;
