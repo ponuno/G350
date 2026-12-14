@@ -2213,6 +2213,8 @@ struct Backend::Impl {
 
   bool rect_gs = true;  // rect lists expanded by rectlist_gs (false: on the CPU, see RectCorners)
   std::unique_ptr<RenderShader> blit_vs, blit_ps, rectlist_gs, depth_ps, resolve_ps, depth_pack_ps, diag_flat_ps, alpha_ps;
+  std::unique_ptr<RenderPipelineLayout> single_layout;
+  std::unique_ptr<RenderShader> single_ps;
   std::unique_ptr<RenderPipeline> depth_pack_pipeline;
   std::unique_ptr<RenderPipeline> depth_copy_pipeline;
   std::function<void(RenderCommandList*)> flush_list;
@@ -2245,13 +2247,14 @@ struct Backend::Impl {
     return ring_set.get();
   }
 
-  RenderPipeline* ResolvePipeline(RenderFormat format) {
-    auto& p = resolve_pipelines[uint32_t(format)];
+  RenderPipeline* ResolvePipeline(RenderFormat format, bool single = false) {
+    // The MSAA alias path still needs the ordinary heap layout.
+    auto& p = resolve_pipelines[uint32_t(format) | (single ? 0x80000000u : 0u)];
     if (!p) {
       RenderGraphicsPipelineDesc desc;
-      desc.pipelineLayout = layout.get();
+      desc.pipelineLayout = single ? single_layout.get() : layout.get();
       desc.vertexShader = blit_vs.get();
-      desc.pixelShader = resolve_ps.get();
+      desc.pixelShader = single ? single_ps.get() : resolve_ps.get();
       desc.renderTargetCount = 1;
       desc.renderTargetFormat[0] = format;
       desc.renderTargetBlend[0] = RenderBlendDesc::Copy();
@@ -3552,6 +3555,31 @@ struct Backend::Impl {
     alpha_ps = device->createShader(g_native_alpha_ps, sizeof(g_native_alpha_ps), "PSAlpha", RenderShaderFormat::SPIRV);
     resolve_ps = device->createShader(g_native_resolve_ps, sizeof(g_native_resolve_ps), "PSResolve",
                                       RenderShaderFormat::SPIRV);
+    if (std::getenv("GTAV_GR52_SINGLE_RESOLVE")) {
+#ifdef GTAV_HAS_SINGLE_RESOLVE
+      RenderDescriptorSetBuilder source;
+      source.begin();
+      source.addTexture(0, 1);
+      source.end();
+      RenderPipelineLayoutBuilder single;
+      single.begin(false, true);
+      single.addDescriptorSet(source);
+      single.addPushConstant(0, 4, 40, RenderShaderStageFlag::VERTEX | RenderShaderStageFlag::PIXEL);
+      single.end();
+      single_layout = single.create(device);
+      single_ps = device->createShader(g_native_single_resolve_ps, sizeof(g_native_single_resolve_ps),
+                                       "PSResolve", RenderShaderFormat::SPIRV);
+      if (!single_layout || !single_ps) {
+        REXLOG_ERROR("[gr52] single resolve initialization failed");
+        return false;
+      }
+#else
+      REXLOG_ERROR("[gr52] rebuild native shader headers for single resolve");
+      return false;
+#endif
+    }
+    if (trace_sets)
+      REXLOG_INFO("[gr52] texture_slots={} single_resolve={}", kTextureDescriptors, single_layout != nullptr);
     depth_pack_ps = device->createShader(g_native_depth_pack_ps, sizeof(g_native_depth_pack_ps), "PSDepthPack",
                                          RenderShaderFormat::SPIRV);
     {
@@ -3821,7 +3849,8 @@ struct Backend::Impl {
     return f == regs::ColorFormat::k2_10_10_10 || f == regs::ColorFormat::k2_10_10_10As10_10_10_10;
   }
 
-  RenderTarget* Target(uint32_t base, uint32_t format, bool depth, uint32_t pitch, uint32_t msaa, uint32_t height) {
+  RenderTarget* Target(uint32_t base, uint32_t format, bool depth, uint32_t pitch, uint32_t msaa,
+                       uint32_t height, uint32_t min_width = 0) {
     if (!depth) format = StorageFormat(format);
     // Diagnostic: the first scene draws with 2x MSAA; force single-sample targets to test whether
     // the Mali fault at that transition comes from the multisampled path.
@@ -3840,14 +3869,19 @@ struct Backend::Impl {
     // previously exhausted memory on G350. Leave the legacy alias bits unchanged.
     if (split_pitch && !msaa && ((!depth && base == 0 && format == 0) || (depth && base == 0x20)))
       key |= uint64_t(pitch) << 40;
+    // A cached half-scale depth image (640x360) cannot back a full-scale
+    // framebuffer (320x720). Separate scale classes before the cache hit test.
+    const auto min_pitch = uint32_t(std::max(16, REXCVAR_GET(gtav_native_scaled_target_min)));
+    const float scale = !msaa && pitch >= min_pitch ? rs : 1.0f;
+    if (scale != 1.0f) key |= uint64_t(1) << 62;
     auto& t = targets[key];
     t.last_frame = frame;
     // Normally shared across pitches: under predicated tiling the guest names the same surface at several
     // pitches across frames, and a pitch-keyed cache allocated a fresh ~3 MB target for each name
     // every frame during the world transition (45 targets, ~150 MB a frame, the OOM peak). Grow the
     // one target to the widest pitch seen; draws/scissors still use their own pitch.
-    if (t.texture && t.width >= pitch && t.height >= height) return &t;
-    const uint32_t width = std::max({pitch, t.width, 16u});
+    if (t.texture && t.width >= std::max(pitch, min_width) && t.height >= height) return &t;
+    const uint32_t width = std::max({pitch, min_width, t.width, 16u});
     // The guest never states a surface height. GTA V renders its 720p targets with predicated
     // tiling (EDRAM holds only a tile of them), but D3D-level draws arrive once for the whole
     // surface, so targets are full size: at least 720 lines, never limited by EDRAM.
@@ -3866,8 +3900,7 @@ struct Backend::Impl {
     // Render scale: on this 1 GB board the world transition's targets alone peak near 300 MB, so
     // the scale applies to the 640-wide scene/shadow targets too (--gtav_native_scaled_target_min,
     // default 640; 1280 was the original full-resolution-only rule).
-    const auto min_pitch = uint32_t(std::max(16, REXCVAR_GET(gtav_native_scaled_target_min)));
-    next.scale = !msaa && pitch >= min_pitch ? rs : 1.0f;
+    next.scale = scale;
     RenderMultisampling ms(SampleCount(msaa));
     const uint32_t tw = Sz(next.width, next.scale), th = Sz(next.height, next.scale);
     // Reuse a recycled texture of the exact shape (see target_pool): the transition allocates
@@ -4674,22 +4707,23 @@ struct Backend::Impl {
         if (targets.count(msaa_key)) LearnRedirect(d.base, surface.pitch / 2, true);
       }
     }
-    // Every attachment of one framebuffer must be at least the framebuffer's size: grow the set
-    // to its tallest member.
+    // Plume sizes the framebuffer from color 0. Grow narrower attachments
+    // without changing their guest pitch, scale class or cache key.
+    const uint32_t min_width = count ? color[0]->width : 0;
     uint32_t tallest = *depth ? (*depth)->height : 0;
     for (uint32_t i = 0; i < count; i++) tallest = std::max(tallest, color[i]->height);
     for (uint32_t i = 0; i < count; i++)
-      if (color[i]->height < tallest) {
+      if (color[i]->height < tallest || color[i]->width < min_width) {
         auto c = regs::Color(r, int(i));
-        color[i] = Target(c.base, uint32_t(c.format), false, surface.pitch, surface.msaa, tallest);
+        color[i] = Target(c.base, uint32_t(c.format), false, surface.pitch, surface.msaa, tallest, min_width);
         if (!color[i]) {
           *depth = nullptr;
           return 0;
         }
       }
-    if (*depth && (*depth)->height < tallest) {
+    if (*depth && ((*depth)->height < tallest || (*depth)->width < min_width)) {
       auto d = regs::Depth(r);
-      *depth = Target(d.base, d.float24, true, surface.pitch, surface.msaa, tallest);
+      *depth = Target(d.base, d.float24, true, surface.pitch, surface.msaa, tallest, min_width);
       if (!*depth) return 0;
     }
     return count;
@@ -7917,8 +7951,9 @@ struct Backend::Impl {
         flush_list(list);
         InvalidateDrawState();  // the flush ended and restarted the list: all bindings are gone
       }
+      const bool single = single_layout && !depth_resolve && !src->msaa;
       RenderPipeline* resolve_pipeline =
-          depth_resolve ? depth_copy_pipeline.get() : ResolvePipeline(dst_format);
+          depth_resolve ? depth_copy_pipeline.get() : ResolvePipeline(dst_format, single);
       if (!resolve_pipeline) return;  // this device cannot compile the resolve shader for the format
       rtrace("shader-pipe-ok");
       if (src_descriptor == src->descriptor)
@@ -7947,19 +7982,36 @@ struct Backend::Impl {
                     sy2 = Sc(int32_t(y2), s), spx = Sc(int32_t(px), s), spy = Sc(int32_t(py), s);
       list->setViewports(RenderViewport(float(spx), float(spy), float(sx2 - sx1), float(sy2 - sy1)));
       list->setScissors(RenderRect(spx, spy, spx + sx2 - sx1, spy + sy2 - sy1));
-      list->setGraphicsPipelineLayout(layout.get());
+      list->setGraphicsPipelineLayout(single ? single_layout.get() : layout.get());
       // GTAV_RESOLVE_USE_BLIT=1: use the proven present-blit pipeline instead of PSResolve. On PanVK
       // v7 the PSResolve draw raises TILE_RANGE_FAULT on the panfrost tiler (~1 in 5 full-frame
       // front resolves) while the identical fullscreen blit of a shot does not.
       static const bool resolve_use_blit = std::getenv("GTAV_RESOLVE_USE_BLIT") != nullptr;
-      if (resolve_use_blit && !depth_resolve && src_descriptor && s == 1.0f && whole) {
+      if (!single && resolve_use_blit && !depth_resolve && src_descriptor && s == 1.0f && whole) {
         BlitTo(list, src_descriptor, dst_format);
         rtrace("shader-blit-draw");
       } else {
       list->setPipeline(resolve_pipeline);
-      list->setGraphicsDescriptorSet(BoundTextures(), 0);
-      list->setGraphicsDescriptorSet(BoundSamplers(), 1);
-    if (RenderDescriptorSet* ring = RingSet()) list->setGraphicsDescriptorSet(ring, 2);
+      if (single) {
+        // Immutable until the frame fence, including any intervening list flushes.
+        RenderDescriptorSetBuilder builder;
+        builder.begin();
+        builder.addTexture(0, 1);
+        builder.end();
+        auto source_set = builder.create(device);
+        if (!source_set || !src->view) {
+          REXLOG_ERROR("[gr52] single resolve source unavailable at frame {}", f.index);
+          return;
+        }
+        source_set->setTexture(0, src->texture.get(), RenderTextureLayout::SHADER_READ, src->view.get());
+        list->setGraphicsDescriptorSet(source_set.get(), 0);
+        old_sets.push_back(std::move(source_set));
+        rtrace("single-source");
+      } else {
+        list->setGraphicsDescriptorSet(BoundTextures(), 0);
+        list->setGraphicsDescriptorSet(BoundSamplers(), 1);
+        if (RenderDescriptorSet* ring = RingSet()) list->setGraphicsDescriptorSet(ring, 2);
+      }
       float scale = (IsFixed16(src->format) ? 32.0f : 1.0f) / (IsFixed16(dst_format) ? 32.0f : 1.0f);
       // Not applied: D3DRESOLVE_EXPONENTBIAS (flags bits 26-31, e.g. 0xEC000000 = -5). GTA V sets -5
       // exactly on its 16_16 resolves, the same /32 the fixed-16 rule above already applies;
@@ -7969,7 +8021,7 @@ struct Backend::Impl {
       static const bool float24_round = !std::getenv("GTAV_NATIVE_DEPTH_FLOAT24") ||
                                         std::string(std::getenv("GTAV_NATIVE_DEPTH_FLOAT24")) != "0";
       int32_t mode = depth_resolve ? (float24_round && regs::Depth(r).float24 ? 2 : 0) : (encode_7e3 ? 1 : 0);
-      int32_t push[10] = {int32_t(src_descriptor), 0, sx1 - spx, sy1 - spy, 0, mode, 0, 0, 0, 0};
+      int32_t push[10] = {single ? 0 : int32_t(src_descriptor), 0, sx1 - spx, sy1 - spy, 0, mode, 0, 0, 0, 0};
       std::memcpy(&push[4], &scale, 4);
       // Viewport origin/size for the pixel-coordinate varying (VSMain); SourceMinusDest still maps
       // the destination pixel to the source texel.
