@@ -25,7 +25,41 @@ PSResolve compiled and ran on this same device. The guest crash does not
 establish a general driver limit. To audit a copy without modifying it, run
 `python3 tools/g350/gr52/check_texture_heap.py spirv_bda`.
 
-## Next test on GR52
+## Scene diagnostics after 808d828
+
+On GR52, guest64 crashed at 1376. Boundary reached at least 1994, with
+almost black offscreen captures at 1856 and 1984. This is a working
+checkpoint for comparison. The crash mechanism is still unknown.
+
+Keep the original spirv_bda and deploy the rebuilt binary and runner together
+after the current run. Use one mode per launch. Compare the same part of the
+scene, including a capture after frame 2500 if possible.
+
+| Command | Difference from boundary |
+| --- | --- |
+| `sh run_gr52_evicttest.sh boundary` | Reference with per-frame counters sampled every 30 guest frames. |
+| `sh run_gr52_evicttest.sh boundary-cache` | Reserve 8 slots. At 8 or fewer free slots, aim for 12 after retirement. |
+| `sh run_gr52_evicttest.sh boundary-depth` | Enable depth resolves. This path previously crashed on Mali, so test separately. |
+| `sh run_gr52_evicttest.sh boundary-batch` | Speed experiment. Split on the first shader resolve per frame and after intervening guest draws. May reintroduce the crash. |
+
+Start with boundary-cache. The old policy blocks new uploads at 32 free
+slots and below 64 free slots attempts to recover 128 via LRU. When targets
+occupy 224 slots this can empty the cache every frame. The smaller reserve
+can cause target overflow, so check for heap-full warnings. It does not
+change descriptor lifetime or shader bounds.
+
+Compare `[gr52-scene]` in the .log with the matching PPM. Resident counts
+cached guest textures with a real descriptor, excluding resolved surfaces.
+Deferred counts blocked lookup attempts, including repeat requests. Depth
+draws count completed CPU draw calls for shader depth resolves. Splits and
+grouped count restarts and skipped restarts in that frame. These counts
+do not establish which texels the GPU sampled.
+
+For another PPM during any running test, use
+`touch /storage/roms/gtav/runtime_candidate27/logs/shot_request`.
+Wait for the file to be consumed before requesting another capture.
+
+## Earlier command buffer and guest index tests
 
 Start with `sh run_gr52_evicttest.sh guest64`. This preserves the original
 guest binaries. When a draw would pass indices above 63, the renderer builds

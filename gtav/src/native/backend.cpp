@@ -3042,17 +3042,29 @@ struct Backend::Impl {
                 released, freed >> 20, targets.size(), (total - freed) >> 20, budget >> 20);
   }
 
+  // Opt-in GR52 probe. When targets alone occupy 224 slots, trying to
+  // recover 128 slots evicts every guest texture, even one used last frame.
+  bool scene_cache = false, batch_resolves = false;
+  uint32_t texture_reserve = 0;
+  struct SceneStats {
+    uint32_t deferred = 0, depth_skipped = 0, depth_draws = 0;
+    uint32_t splits = 0, grouped = 0, last_draw_count = 0;
+  } scene;
+
   void EvictTextures() {
     if (std::getenv("GTAV_NATIVE_NO_EVICT") != nullptr) return;  // see EvictTargets
     EvictTexturesOverBudget();
     auto available = [&] { return AvailableDescriptors(); };
-    if (available() >= kTextureDescriptors / 4) return;
+    // A small refill window leaves room for streaming without discarding
+    // the whole working set. Retired slots still wait for the usual fence.
+    const uint32_t threshold = scene_cache ? texture_reserve + 1 : kTextureDescriptors / 4;
+    if (available() >= threshold) return;
     constexpr uint64_t kMinIdleFrames = 600;
     std::vector<std::pair<uint64_t, uint64_t>> idle;  // used_frame, key
     for (const auto& [key, t] : textures)
       if (frame - t.used_frame >= kMinIdleFrames && (t.texture || t.failed)) idle.emplace_back(t.used_frame, key);
     std::sort(idle.begin(), idle.end());
-    uint32_t want = kTextureDescriptors / 5, freed = 0, released = 0;
+    uint32_t want = scene_cache ? texture_reserve + 4 : kTextureDescriptors / 5, freed = 0, released = 0;
     for (const auto& [used, key] : idle) {
       if (available() + freed >= want) break;
       auto it = textures.find(key);
@@ -3071,7 +3083,7 @@ struct Backend::Impl {
     REXLOG_INFO("[native] texture cache: {} free descriptors left, released {} textures idle for {}+ frames "
                 "({} descriptors back after this frame; {} released so far, {} cached)",
                 available(), released, kMinIdleFrames, freed, textures_evicted, textures.size());
-    if (available() >= kTextureDescriptors / 4) return;
+    if (scene_cache ? available() + freed >= want : available() >= threshold) return;
     // Tier 2 (the world-transition burst streams hundreds of new textures over a few frames and
     // none of them is idle yet): evict least-recently-used textures not used by this frame.
     // Execute starts with the GPU idle (kFramesInFlight == 1 and the previous frame's fence
@@ -3082,7 +3094,7 @@ struct Backend::Impl {
     for (const auto& [key, t] : textures)
       if (t.used_frame < frame && (t.texture || t.failed)) lru.emplace_back(t.used_frame, key);
     std::sort(lru.begin(), lru.end());
-    const uint32_t want2 = kTextureDescriptors / 2;
+    const uint32_t want2 = scene_cache ? want - freed : kTextureDescriptors / 2;
     uint32_t freed2 = 0, released2 = 0;
     for (const auto& [used, key] : lru) {
       if (available() + freed2 >= want2) break;
@@ -3331,6 +3343,9 @@ struct Backend::Impl {
     device = dev;
     guest64 = std::getenv("GTAV_GR52_GUEST64") != nullptr;
     resolve_boundary = std::getenv("GTAV_GR52_RESOLVE_BOUNDARY") != nullptr;
+    scene_cache = std::getenv("GTAV_GR52_SCENE_CACHE") != nullptr;
+    batch_resolves = std::getenv("GTAV_GR52_BATCH_RESOLVES") != nullptr;
+    texture_reserve = scene_cache ? 8u : (std::getenv("GTAV_GR52_RESERVE_TARGETS") ? 32u : 0u);
     if (guest64 || resolve_boundary)
       REXLOG_INFO("[gr52] guest64={} resolve_boundary={}", guest64, resolve_boundary);
     split_pitch = std::getenv("GTAV_GR52_SPLIT_PITCH") != nullptr;
@@ -4193,10 +4208,11 @@ struct Backend::Impl {
     uint64_t key = Hash(words, 24);
     // Leave room for targets and resolves during a streaming burst. Look up existing
     // entries first so pressure never hides a resident texture or caches a failed upload.
-    static const uint32_t reserve = std::getenv("GTAV_GR52_RESERVE_TARGETS") ? 32u : 0u;
+    const uint32_t reserve = texture_reserve;
     if (AvailableDescriptors() <= reserve) {
       auto it = textures.find(key);
       if (it == textures.end() || it->second.descriptor < kFirstTextureDescriptor) {
+        ++scene.deferred;
         static uint64_t last_warning = ~0ull;
         if (last_warning != frame) {
           last_warning = frame;
@@ -7806,7 +7822,10 @@ struct Backend::Impl {
     RenderTarget* src = nullptr;
     bool depth_resolve = source >= 4;
     static const bool skip_depth_resolves = std::getenv("GTAV_NATIVE_SKIP_DEPTH_RESOLVES") != nullptr;
-    if (depth_resolve && skip_depth_resolves) return;  // Mali blob segfaults in the depth-copy draw (rtrace frame 2447)
+    if (depth_resolve && skip_depth_resolves) {
+      ++scene.depth_skipped;
+      return;
+    }
     if (!depth_resolve) {
       auto c = regs::Color(r, int(source));
       src = Target(c.base, uint32_t(c.format), false, surface.pitch, surface.msaa, dh);
@@ -8033,11 +8052,19 @@ struct Backend::Impl {
                      (unsigned long long)previous_ps, high_draws, max_guest_slot, compact_sets, active_query);
         std::fflush(stderr);
       }
-      if (flush_list && (resolve_boundary ? boundary : young) && active_query < 0) {
+      // Always isolate the first shader resolve, then optionally group only
+      // consecutive resolves without an intervening guest draw.
+      if (boundary && batch_resolves && scene.splits && scene.last_draw_count == draws_this_frame &&
+          active_query < 0) {
+        ++scene.grouped;
+        rtrace("prefix-grouped");
+      } else if (flush_list && (resolve_boundary ? boundary : young) && active_query < 0) {
         rtrace("prefix-submit");
         flush_list(list);
         bound_fb = nullptr;
         InvalidateDrawState();
+        ++scene.splits;
+        scene.last_draw_count = draws_this_frame;
         rtrace("prefix-restarted");
       } else if (boundary) {
         rtrace("prefix-not-split");
@@ -8136,6 +8163,7 @@ struct Backend::Impl {
         rtrace("shader-pre-draw");
         list->drawInstanced(3, 1, 0, 0);
       }
+      if (depth_resolve) ++scene.depth_draws;
       rtrace("shader-post-draw");
       // GTAV_FLUSH_EVERY_RESOLVE=1: end+submit+wait after every resolve draw. The last logged
       // resolve before a hang/fault is then the faulting one (the burst batches hundreds of
@@ -8294,6 +8322,7 @@ RenderTexture* Backend::Execute(const FramePacket& f, RenderCommandList* list, u
   auto& s = *impl_;
   s.frame++;
   s.draws_this_frame = 0;
+  s.scene = {};
   s.previous_vs = s.previous_ps = 0;
   s.high_draws = s.compact_sets = s.max_guest_slot = 0;
   s.PreHash();
@@ -8496,6 +8525,15 @@ RenderTexture* Backend::Execute(const FramePacket& f, RenderCommandList* list, u
   s.lost_pipeline = s.lost_vs = s.lost_ps = 0;
   s.pipeline_wait_ms = 0;
   s.lost_first.clear();
+  if (s.resolve_boundary && f.index % 30 == 0) {
+    uint32_t resident = 0;
+    for (const auto& entry : s.textures)
+      if (entry.second.texture && entry.second.descriptor >= kFirstTextureDescriptor) ++resident;
+    REXLOG_INFO("[gr52-scene] guest={} reserve={} free={} resident={} uploads={} deferred={} "
+                "depth_skipped={} depth_draws={} splits={} grouped={}",
+                f.index, s.texture_reserve, s.AvailableDescriptors(), resident, s.stat_textures,
+                s.scene.deferred, s.scene.depth_skipped, s.scene.depth_draws, s.scene.splits, s.scene.grouped);
+  }
   if (f.index % 150 == 0) {
     uint64_t rss_kb = 0, avail_mb = 0, heap_live_mb = 0, heap_arena_mb = 0;
 #if defined(__linux__)

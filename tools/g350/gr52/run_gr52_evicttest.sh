@@ -3,12 +3,15 @@
 # Trace resolves with eviction enabled and 32 slots reserved for render surfaces.
 # Choose one experiment per process. Presence flags must be unset, even "0" enables them.
 mode=${1:-control}
+unset GTAV_GR52_SCENE_CACHE GTAV_GR52_BATCH_RESOLVES
 unset GTAV_GR52_SERIAL_DRAW GTAV_GR52_SNAPSHOT_SETS GTAV_GR52_SPLIT_PITCH GTAV_GR52_TRANSFER GTAV_GR52_SINGLE_RESOLVE
 unset GTAV_GR52_GUEST64 GTAV_GR52_RESOLVE_BOUNDARY GTAV_FLUSH_NEW_FB GTAV_FLUSH_EVERY_DRAW GTAV_FLUSH_EVERY_RESOLVE
 case "$mode" in
   control) ;;
   guest64) export GTAV_GR52_GUEST64=1 ;;
-  boundary) export GTAV_GR52_RESOLVE_BOUNDARY=1 ;;
+  boundary|boundary-depth) export GTAV_GR52_RESOLVE_BOUNDARY=1 ;;
+  boundary-cache) export GTAV_GR52_RESOLVE_BOUNDARY=1 GTAV_GR52_SCENE_CACHE=1 ;;
+  boundary-batch) export GTAV_GR52_RESOLVE_BOUNDARY=1 GTAV_GR52_BATCH_RESOLVES=1 ;;
   guest64-boundary) export GTAV_GR52_GUEST64=1 GTAV_GR52_RESOLVE_BOUNDARY=1 ;;
   single) export GTAV_GR52_SINGLE_RESOLVE=1 ;;
   single-transfer) export GTAV_GR52_SINGLE_RESOLVE=1 GTAV_GR52_TRANSFER=1 ;;
@@ -17,13 +20,13 @@ case "$mode" in
   serial) export GTAV_GR52_SERIAL_DRAW=1 ;;
   snapshot) export GTAV_GR52_SNAPSHOT_SETS=1 ;;
   both) export GTAV_GR52_SERIAL_DRAW=1 GTAV_GR52_SNAPSHOT_SETS=1 ;;
-  *) echo "Usage: $0 [control|guest64|boundary|guest64-boundary|single|single-transfer|pitch|transfer|snapshot|serial|both]" >&2; exit 2 ;;
+  *) echo "Usage: $0 [control|guest64|boundary|boundary-cache|boundary-depth|boundary-batch|guest64-boundary|single|single-transfer|pitch|transfer|snapshot|serial|both]" >&2; exit 2 ;;
 esac
 BASE=/storage/roms/gtav
 CAND=$BASE/runtime_candidate27
 SPIRV=${GTAV_GR52_SPIRV_DIR:-$BASE/spirv_bda}
 case "$mode" in
-  guest64|boundary|guest64-boundary) SPIRV=$BASE/spirv_bda ;;
+  guest64|boundary|boundary-*|guest64-boundary) SPIRV=$BASE/spirv_bda ;;
 esac
 if [ ! -d "$SPIRV" ]; then
   echo "Missing shader directory: $SPIRV" >&2
@@ -45,7 +48,11 @@ export GTAV_NATIVE_OFFSCREEN_CAPTURE=1
 export GTAV_NATIVE_NO_MSAA=1 GTAV_NO_SHADER_PRELOAD=1
 export VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/mali.json
 export PLUME_NO_PIPELINE_CACHE=1 PLUME_NO_PIPELINE_CACHE_SEED=1
-export GTAV_NATIVE_SKIP_DEPTH_RESOLVES=1
+if [ "$mode" = boundary-depth ]; then
+  unset GTAV_NATIVE_SKIP_DEPTH_RESOLVES
+else
+  export GTAV_NATIVE_SKIP_DEPTH_RESOLVES=1
+fi
 export GTAV_RESOLVE_TRACE=1
 unset GTAV_NATIVE_NO_EVICT
 export GTAV_GR52_RESERVE_TARGETS=1
