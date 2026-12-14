@@ -18,20 +18,44 @@ cmake --build build-g350 --target gtav_fast -j 12
 python3 tools/g350/gr52/check_texture_heap.py build-g350/native_shaders/native_resolve_ps.h
 ```
 
-Expect `{256: 1}`. External guest modules are separate. Audit a local copy
-of the deployed corpus with `python3 tools/g350/gr52/check_texture_heap.py spirv_bda`.
-If the report lists 64, use a fresh directory for an optional migration.
+Expect `{256: 1}` for the native header. **Keep the external guest corpus at
+its original 64 slots on GR52.** The migrated spirv_bda_256 corpus triggered
+a separate compiler crash at frame 0 (+0x1c5457c). The native 256-slot
+PSResolve compiled and ran on this same device. The guest crash does not
+establish a general driver limit. To audit a copy without modifying it, run
+`python3 tools/g350/gr52/check_texture_heap.py spirv_bda`.
 
-```sh
-python3 tools/g350/gr52/check_texture_heap.py spirv_bda --output spirv_bda_256
-python3 tools/g350/gr52/check_texture_heap.py spirv_bda_256
-```
+## Next test on GR52
 
-The script only expands fixed 64-element sampled image arrays at set 0 binding 0
-with direct SPIR-V decorations. It preserves unrelated constants and sidecars.
-Runtime or unknown sizes need separate review. Keep the original directory.
-After copying the new directory to the board, select it for one run with
-`GTAV_GR52_SPIRV_DIR=/storage/roms/gtav/spirv_bda_256 sh run_gr52_evicttest.sh control`.
+Start with `sh run_gr52_evicttest.sh guest64`. This preserves the original
+guest binaries. When a draw would pass indices above 63, the renderer builds
+a local table and rewrites just its upload copy of the 96 texture indices.
+The null slots and sampler indices stay unchanged. The Vulkan layout remains
+256 entries wide and unused entries reference a fallback view. The extra
+allocations and descriptor writes can add time and memory pressure.
+
+If the same crash occurs, run `sh run_gr52_evicttest.sh boundary` separately.
+Starting at guest frame 1200 this submits the preceding commands and waits
+for their fence **before** each shader resolve. A successful wait resets the
+same command buffer and records the resolve with fresh bindings. This can
+be slow. An open occlusion query prevents the split. The combined mode
+`guest64-boundary` is available if both changes need to be tested together.
+These three modes force the original /storage/roms/gtav/spirv_bda directory.
+
+Look in stderr immediately before the failure.
+
+- `[gr52-prefix]` reports cumulative guest draw calls in this frame, the last
+  emitted guest VS/PS hashes, how many prepared draws referenced slots >=64
+  (high), the maximum original slot (max), compact set allocations (compact)
+  and the current query index (-1 means none). These are fetch-table entries,
+  not proof that a shader sampled them. Zero hashes mean no guest draw yet.
+- `prefix-submit` followed by `prefix-restarted` confirms the prefix fence
+  signalled and the command list restarted. Check whether the draw still fails.
+- `prefix-not-split` means this resolve was not isolated.
+- Exit 90 with no restart means the preceding submission failed to signal
+  within 15 seconds or the device was lost. Check the log for device_lost.
+  Exit 92 indicates that the callback received a different recording list.
+  Timing changes and cache effects can also shift a crash.
 
 ## Run one mode per launch
 
@@ -41,7 +65,10 @@ over SSH. Leave offscreen capture enabled to keep Wayland presentation out of th
 
 | Command | What changes |
 | --- | --- |
-| `sh run_gr52_evicttest.sh control` | Test corrected shader bounds and attachment extents first. |
+| `sh run_gr52_evicttest.sh guest64` | Remap guest draws into the original shader bounds. |
+| `sh run_gr52_evicttest.sh boundary` | Fence and restart before shader resolves. |
+| `sh run_gr52_evicttest.sh guest64-boundary` | Combine both probes. |
+| `sh run_gr52_evicttest.sh control` | Compare with the existing renderer. |
 | `sh run_gr52_evicttest.sh single` | Use a separate layout with one sampled image for single-sample color PSResolve draws. |
 | `sh run_gr52_evicttest.sh single-transfer` | Transfer eligible regions and use the single-image shader for conversions. |
 | `sh run_gr52_evicttest.sh pitch` | Separate pitches for single-sample color base 000 (storage format 0) and depth base 020. |
@@ -50,7 +77,7 @@ over SSH. Leave offscreen capture enabled to keep Wayland presentation out of th
 | `sh run_gr52_evicttest.sh serial` | Use a single mutex for backend graphics pipeline creation and indexed and non-indexed draws. |
 | `sh run_gr52_evicttest.sh both` | Enable both experiments. |
 
-Try control first. In single mode look for `single_resolve=true` and
+In single mode look for `single_resolve=true` and
 `single-source`. The logged src index still identifies the original target.
 The isolated shader binds its view directly at index zero. Descriptor sets
 stay alive until the frame fence and contribute to the snapshots count.
@@ -88,7 +115,7 @@ does not serialize unrelated driver calls. Snapshot covers sets 0 and 1 only.
 ## Target growth and partial resolves
 
 Both serial and snapshot crashed on eb5936b with sampled indices 69 and 224.
-Use control on the new binary first, then pitch and transfer separately.
+Previous tests used control, pitch and transfer separately.
 All modes include the growth, layout retirement and allocation failure fixes.
 Pitch mode changes memory use, allocation order and sharing between pitches.
 Transfer mode leaves conversions, depth, MSAA, mip chains and cubes on their

@@ -687,8 +687,13 @@ class Renderer {
     CreateFramebuffers();
     REXLOG_INFO("[native] init: framebuffers created, backend init");
     backend_ok_ = backend_.Init(device_.get());
-    if (std::getenv("GTAV_FLUSH_NEW_FB")) {
-      backend_.SetFlushCallback([this](plume::RenderCommandList* l) {
+    const bool boundary = std::getenv("GTAV_GR52_RESOLVE_BOUNDARY") != nullptr;
+    if (boundary || std::getenv("GTAV_FLUSH_NEW_FB")) {
+      backend_.SetFlushCallback([this, boundary](plume::RenderCommandList* l) {
+        if (boundary && l != lists_[slot_].get()) {
+          REXLOG_ERROR("[gr52] resolve boundary requires direct recording");
+          _exit(92);
+        }
         if (flush_broken_) return;  // a segment already failed to finish: the device is suspect
         l->end();
         const plume::RenderCommandList* lists = l;
@@ -700,16 +705,17 @@ class Renderer {
         // A Mali job that hit a GPU fault never signals its fence; waiting forever turned the
         // renderer into a zombie (swap waits timing out, the guest running ahead, then a crash).
         // Wait bounded, log and stop flushing this frame instead.
-        const bool done = queue_cmd_->waitForCommandFenceTimeout(fence, 2000000000ull);
+        const uint64_t timeout_s = boundary ? 15 : 2;
+        const bool done = queue_cmd_->waitForCommandFenceTimeout(fence, timeout_s * 1000000000ull);
         if (done) queue_cmd_->resetCommandFence(fence);
         if (!done) {
-          REXLOG_ERROR("[native] flush segment unfinished after 2 s (GPU job lost?); last draw: {}; skipping further flushes this frame",
-                       Backend::LastDrawInfo());
+          REXLOG_ERROR("[native] flush segment unfinished after {} s, device_lost={} last draw: {}",
+                       timeout_s, queue_cmd_->isDeviceLost(), Backend::LastDrawInfo());
           flush_broken_ = true;
           // GTAV_FLUSH_EXIT=1: stop right at the first faulted submit. The blob livelocks afterwards
           // (jobs keep faulting, the guest waits on a frame the renderer never finishes) and the
           // board sometimes hangs hard; exiting keeps the diagnosis and the console usable.
-          if (std::getenv("GTAV_FLUSH_EXIT") != nullptr) {
+          if (boundary || std::getenv("GTAV_FLUSH_EXIT") != nullptr) {
             REXLOG_ERROR("[native] flush fault: exiting to keep the device alive");
             _exit(90);
           }

@@ -4,8 +4,12 @@
 # Choose one experiment per process. Presence flags must be unset, even "0" enables them.
 mode=${1:-control}
 unset GTAV_GR52_SERIAL_DRAW GTAV_GR52_SNAPSHOT_SETS GTAV_GR52_SPLIT_PITCH GTAV_GR52_TRANSFER GTAV_GR52_SINGLE_RESOLVE
+unset GTAV_GR52_GUEST64 GTAV_GR52_RESOLVE_BOUNDARY GTAV_FLUSH_NEW_FB GTAV_FLUSH_EVERY_DRAW GTAV_FLUSH_EVERY_RESOLVE
 case "$mode" in
   control) ;;
+  guest64) export GTAV_GR52_GUEST64=1 ;;
+  boundary) export GTAV_GR52_RESOLVE_BOUNDARY=1 ;;
+  guest64-boundary) export GTAV_GR52_GUEST64=1 GTAV_GR52_RESOLVE_BOUNDARY=1 ;;
   single) export GTAV_GR52_SINGLE_RESOLVE=1 ;;
   single-transfer) export GTAV_GR52_SINGLE_RESOLVE=1 GTAV_GR52_TRANSFER=1 ;;
   pitch) export GTAV_GR52_SPLIT_PITCH=1 ;;
@@ -13,11 +17,14 @@ case "$mode" in
   serial) export GTAV_GR52_SERIAL_DRAW=1 ;;
   snapshot) export GTAV_GR52_SNAPSHOT_SETS=1 ;;
   both) export GTAV_GR52_SERIAL_DRAW=1 GTAV_GR52_SNAPSHOT_SETS=1 ;;
-  *) echo "Usage: $0 [control|single|single-transfer|pitch|transfer|snapshot|serial|both]" >&2; exit 2 ;;
+  *) echo "Usage: $0 [control|guest64|boundary|guest64-boundary|single|single-transfer|pitch|transfer|snapshot|serial|both]" >&2; exit 2 ;;
 esac
 BASE=/storage/roms/gtav
 CAND=$BASE/runtime_candidate27
 SPIRV=${GTAV_GR52_SPIRV_DIR:-$BASE/spirv_bda}
+case "$mode" in
+  guest64|boundary|guest64-boundary) SPIRV=$BASE/spirv_bda ;;
+esac
 if [ ! -d "$SPIRV" ]; then
   echo "Missing shader directory: $SPIRV" >&2
   exit 1

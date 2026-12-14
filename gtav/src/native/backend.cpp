@@ -3123,6 +3123,57 @@ struct Backend::Impl {
   using OldSets = std::vector<std::unique_ptr<RenderDescriptorSet>>;
   OldSets old_sets;
 
+  // The original GR52 guest binaries declare arrays of 64 images. The native
+  // blit shaders and Vulkan layout still use the full 256-entry heap.
+  bool guest64 = false, resolve_boundary = false;
+  uint64_t previous_vs = 0, previous_ps = 0;
+  uint32_t high_draws = 0, compact_sets = 0, max_guest_slot = 0;
+  RenderDescriptorSet* compact_set = nullptr;
+  std::array<uint32_t, kTextureDescriptors> compact_index{};
+
+  // sc[0..95] has one 2D, volume and cube index per fetch. At most one
+  // dimension per fetch is non-null, so 32 images plus 4 reserved slots fit.
+  // Never rewrite the fetch cache or the native heap. Only the upload copy
+  // and set 0 of this guest draw use local indices.
+  RenderDescriptorSet* CompactGuestTextures(uint32_t* sc) {
+    constexpr uint32_t limit = 64;
+    bool rebuild = !compact_set;
+    for (unsigned i = 0; i < 96; ++i) {
+      if (sc[i] >= kTextureDescriptors) return nullptr;
+      if (sc[i] >= kFirstTextureDescriptor && !compact_index[sc[i]]) rebuild = true;
+    }
+    if (rebuild) {
+      compact_set = nullptr;
+      compact_index.fill(0);
+      std::array<uint32_t, limit> source{};
+      for (uint32_t i = 0; i < kFirstTextureDescriptor; ++i) source[i] = compact_index[i] = i;
+      uint32_t next = kFirstTextureDescriptor;
+      for (unsigned i = 0; i < 96; ++i) {
+        const auto id = sc[i];
+        if (id < kFirstTextureDescriptor || compact_index[id]) continue;
+        if (next >= limit || !images[id].texture) return nullptr;
+        source[next] = id;
+        compact_index[id] = next++;
+      }
+      RenderDescriptorSetBuilder builder;
+      builder.begin();
+      builder.addTexture(0, kTextureDescriptors);
+      builder.end();
+      auto set = builder.create(device);
+      if (!set) return nullptr;
+      // Fixed layout, no PARTIALLY_BOUND. Initialize even the unused tail.
+      for (uint32_t i = 0; i < kTextureDescriptors; ++i) {
+        const auto& b = images[i < next ? source[i] : kNull2D];
+        set->setTexture(i, b.texture, b.layout, b.view);
+      }
+      compact_set = set.get();
+      old_sets.push_back(std::move(set));
+      ++compact_sets;
+    }
+    for (unsigned i = 0; i < 96; ++i) sc[i] = compact_index[sc[i]];
+    return compact_set;
+  }
+
   RenderDescriptorSet* BoundTextures() {
     textures_bound = true;
     return texture_set.get();
@@ -3169,6 +3220,7 @@ struct Backend::Impl {
 
   void WriteTexture(uint32_t i, RenderTexture* texture, RenderTextureLayout layout, RenderTextureView* view) {
     BeforeHeapWrite(true);
+    if (compact_set && (i < kFirstTextureDescriptor || compact_index[i])) compact_set = nullptr;
     images[i] = {texture, layout, view};
     texture_set->setTexture(i, texture, layout, view);
   }
@@ -3277,6 +3329,10 @@ struct Backend::Impl {
 
   bool Init(RenderDevice* dev) {
     device = dev;
+    guest64 = std::getenv("GTAV_GR52_GUEST64") != nullptr;
+    resolve_boundary = std::getenv("GTAV_GR52_RESOLVE_BOUNDARY") != nullptr;
+    if (guest64 || resolve_boundary)
+      REXLOG_INFO("[gr52] guest64={} resolve_boundary={}", guest64, resolve_boundary);
     split_pitch = std::getenv("GTAV_GR52_SPLIT_PITCH") != nullptr;
     transfer_resolves = std::getenv("GTAV_GR52_TRANSFER") != nullptr;
     if (split_pitch || transfer_resolves)
@@ -6413,6 +6469,22 @@ struct Backend::Impl {
       draw_state.pipeline = nullptr;
       draw_state.viewports = 0;
     }
+    RenderDescriptorSet* guest_set = nullptr;
+    if (guest64 || trace_sets) {
+      const auto highest = *std::max_element(sc, sc + 96);
+      max_guest_slot = std::max(max_guest_slot, highest);
+      if (highest >= 64) {
+        ++high_draws;
+        if (guest64) {
+          guest_set = CompactGuestTextures(sc);
+          if (!guest_set) {
+            REXLOG_ERROR("[gr52] guest64 mapping failed guest={} max={}", f.index, highest);
+            skip_draw("guest64 mapping failed");
+            return;
+          }
+        }
+      }
+    }
     // Set 4 must be known before the descriptor sets are first bound for this draw state.
     auto shared = upload.Allocate(kSharedConstantsSize);
     std::memcpy(shared.cpu, shared_cpu, kSharedConstantsSize);
@@ -6495,9 +6567,9 @@ struct Backend::Impl {
       }
     }
     auto& ds = draw_state;
-    if (!ds.sets) {
+    if (!ds.sets || guest64) {
       list->setGraphicsPipelineLayout(layout.get());
-      list->setGraphicsDescriptorSet(BoundTextures(), 0);
+      list->setGraphicsDescriptorSet(guest_set ? guest_set : BoundTextures(), 0);
       list->setGraphicsDescriptorSet(BoundSamplers(), 1);
       if (ssbo_bound) list->setGraphicsDescriptorSet(ssbo_bound, 2);
       ds.sets = true;
@@ -6510,7 +6582,7 @@ struct Backend::Impl {
     if (ring_mode != 0) {
       // This pipeline's layout declares set 4 as a texel buffer / SSBO, not the default ring image:
       // descriptor sets bound under the other layout are incompatible, so bind them again here.
-      list->setGraphicsDescriptorSet(BoundTextures(), 0);
+      list->setGraphicsDescriptorSet(guest_set ? guest_set : BoundTextures(), 0);
       list->setGraphicsDescriptorSet(BoundSamplers(), 1);
       if (ssbo_bound) list->setGraphicsDescriptorSet(ssbo_bound, 2);
     }
@@ -6745,6 +6817,8 @@ struct Backend::Impl {
       draws_this_frame++;
       DrawInstanced(list, draw_count, 1, d.start - snap_first, 0);
     }
+    previous_vs = d.vs_hash;
+    previous_ps = d.ps_hash;
     // GTAV_FLUSH_EVERY_DRAW=1: end+submit+wait after every draw and log it, so the last logged draw
     // before a GPU fault is the one whose bindings are invalid (the fault itself is asynchronous).
     if (flush_list && std::getenv("GTAV_FLUSH_EVERY_DRAW") != nullptr) {
@@ -7947,9 +8021,26 @@ struct Backend::Impl {
       // timing experiment only: the destination keeps stale contents
     } else if (shader_copy) {
       rtrace("shader");
-      if (flush_list && (dst.created_frame == f.index || (f.index && dst.created_frame == f.index - 1))) {
+      // A failure in vkCmdDraw can reflect the state recorded earlier on this
+      // command buffer. Submit and retire the prefix BEFORE binding this resolve.
+      // Do not split an occlusion query between command buffers.
+      const bool boundary = resolve_boundary && f.index >= 1200;
+      const bool young = dst.created_frame == f.index || (f.index && dst.created_frame == f.index - 1);
+      if (rtrace_on) {
+        std::fprintf(stderr, "[gr52-prefix] guest=%llu draws=%u vs=%016llX ps=%016llX high=%u max=%u "
+                             "compact=%u query=%d\n",
+                     (unsigned long long)f.index, draws_this_frame, (unsigned long long)previous_vs,
+                     (unsigned long long)previous_ps, high_draws, max_guest_slot, compact_sets, active_query);
+        std::fflush(stderr);
+      }
+      if (flush_list && (resolve_boundary ? boundary : young) && active_query < 0) {
+        rtrace("prefix-submit");
         flush_list(list);
-        InvalidateDrawState();  // the flush ended and restarted the list: all bindings are gone
+        bound_fb = nullptr;
+        InvalidateDrawState();
+        rtrace("prefix-restarted");
+      } else if (boundary) {
+        rtrace("prefix-not-split");
       }
       const bool single = single_layout && !depth_resolve && !src->msaa;
       RenderPipeline* resolve_pipeline =
@@ -8203,6 +8294,8 @@ RenderTexture* Backend::Execute(const FramePacket& f, RenderCommandList* list, u
   auto& s = *impl_;
   s.frame++;
   s.draws_this_frame = 0;
+  s.previous_vs = s.previous_ps = 0;
+  s.high_draws = s.compact_sets = s.max_guest_slot = 0;
   s.PreHash();
   if (int threads = REXCVAR_GET(gtav_native_convert_threads); threads > 0 && !s.converter_pool)
     s.converter_pool = std::make_unique<StreamConverter>(std::min(threads, 6));
@@ -8592,6 +8685,7 @@ void Backend::BeginFrame(uint32_t slot) {
   impl_->slot_targets = REXCVAR_GET(gtav_native_slot_targets);  // live; EndFrame swaps the same way
   impl_->upload_bytes_frame = 0;
   impl_->SwapFrameState(impl_->parked[slot]);
+  impl_->compact_set = nullptr;
   impl_->bound_writes = 0;
   // With one frame in flight the previous fence has passed. With multiple
   // slots keep the bound flags conservative until a fresh set is allocated.
