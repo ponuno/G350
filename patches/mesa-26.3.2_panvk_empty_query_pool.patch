@@ -1,0 +1,13 @@
+--- mesa-26.3.2/src/panfrost/vulkan/panvk_vX_query_pool.c	2026-12-09 17:19:27.000000000 +0300
++++ /home/vasya/mesa/mesa-26.3.2/src/panfrost/vulkan/panvk_vX_query_pool.c	2026-12-14 03:40:36.859350754 +0300
+@@ -79,6 +79,10 @@
+    pool->query_stride = reports_per_query * sizeof(struct panvk_query_report);
+ 
+    assert(pool->vk.query_count > 0);
++   /* vkCreateQueryPool allows queryCount == 0; rexglue creates an empty pool when
++    * occlusion queries are disabled, and no backing storage is needed. */
++   if (pool->vk.query_count == 0)
++      return VK_SUCCESS;
+ 
+    struct panvk_pool_alloc_info alloc_info = {
+       .size = pool->reports_per_query * sizeof(struct panvk_query_report) *

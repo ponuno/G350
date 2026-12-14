@@ -1,0 +1,94 @@
+diff --git a/gtav/src/native/backend.cpp b/gtav/src/native/backend.cpp
+index cbd28f4..81e6b88 100644
+--- a/gtav/src/native/backend.cpp
++++ b/gtav/src/native/backend.cpp
+@@ -2628,8 +2628,16 @@ struct Backend::Impl {
+     list->setGraphicsDescriptorSet(sampler_set.get(), 1);
+     if (RenderDescriptorSet* ring = RingSet()) list->setGraphicsDescriptorSet(ring, 2);
+     float scale = 1.0f;
+-    int32_t push[6] = {int32_t(scratch.descriptor), 0, 0, 0, 0, 3};
++    int32_t push[10] = {int32_t(scratch.descriptor), 0, 0, 0, 0, 0, 0, 0, 0, 0};
+     std::memcpy(&push[4], &scale, 4);
++    {
++      // The alias reads a 2x-sized source into a w x h target (mode 3 in the old shader).
++      const float zero = 0.0f, sw = float(2 * w), sh = float(2 * h);
++      std::memcpy(&push[6], &zero, 4);
++      std::memcpy(&push[7], &zero, 4);
++      std::memcpy(&push[8], &sw, 4);
++      std::memcpy(&push[9], &sh, 4);
++    }
+     list->setGraphicsPushConstants(0, push, 0, sizeof(push));
+     list->drawInstanced(3, 1, 0, 0);
+     t->written = ++target_serial;
+@@ -3064,7 +3072,7 @@ struct Backend::Impl {
+       set.end();
+       lb.addDescriptorSet(set);
+     }
+-    lb.addPushConstant(0, 4, 24, RenderShaderStageFlag::VERTEX | RenderShaderStageFlag::PIXEL);
++    lb.addPushConstant(0, 4, 40, RenderShaderStageFlag::VERTEX | RenderShaderStageFlag::PIXEL);
+     lb.end();
+     layout = lb.create(device);
+     // Second layout: the same sets, but set 2 is the upload chunk as a storage buffer. Guest shaders
+@@ -3086,7 +3094,7 @@ struct Backend::Impl {
+       sb.addDescriptorSet(tset);   // 0
+       sb.addDescriptorSet(sset);   // 1
+       sb.addDescriptorSet(rset);   // 2
+-      sb.addPushConstant(0, 4, 24, RenderShaderStageFlag::VERTEX | RenderShaderStageFlag::PIXEL);
++      sb.addPushConstant(0, 4, 40, RenderShaderStageFlag::VERTEX | RenderShaderStageFlag::PIXEL);
+       sb.end();
+       layout_ssbo = sb.create(device);
+       REXLOG_INFO("[native] set 4 SSBO layout: {}", layout_ssbo != nullptr);
+@@ -3108,7 +3116,7 @@ struct Backend::Impl {
+       tb.addDescriptorSet(tset2);  // 0
+       tb.addDescriptorSet(sset2);  // 1
+       tb.addDescriptorSet(rset2);  // 2
+-      tb.addPushConstant(0, 4, 24, RenderShaderStageFlag::VERTEX | RenderShaderStageFlag::PIXEL);
++      tb.addPushConstant(0, 4, 40, RenderShaderStageFlag::VERTEX | RenderShaderStageFlag::PIXEL);
+       tb.end();
+       layout_texel = tb.create(device);
+       REXLOG_INFO("[native] set 4 texel layout: {}", layout_texel != nullptr);
+@@ -7492,8 +7500,16 @@ struct Backend::Impl {
+       static const bool float24_round = !std::getenv("GTAV_NATIVE_DEPTH_FLOAT24") ||
+                                         std::string(std::getenv("GTAV_NATIVE_DEPTH_FLOAT24")) != "0";
+       int32_t mode = depth_resolve ? (float24_round && regs::Depth(r).float24 ? 2 : 0) : (encode_7e3 ? 1 : 0);
+-      int32_t push[6] = {int32_t(src_descriptor), 0, sx1 - spx, sy1 - spy, 0, mode};
++      int32_t push[10] = {int32_t(src_descriptor), 0, sx1 - spx, sy1 - spy, 0, mode, 0, 0, 0, 0};
+       std::memcpy(&push[4], &scale, 4);
++      // Source texel rectangle for PSResolve (host texels of the source texture).
++      {
++        const float u0 = float(sx1), v0 = float(sy1), du = float(sx2 - sx1), dv = float(sy2 - sy1);
++        std::memcpy(&push[6], &u0, 4);
++        std::memcpy(&push[7], &v0, 4);
++        std::memcpy(&push[8], &du, 4);
++        std::memcpy(&push[9], &dv, 4);
++      }
+       list->setGraphicsPushConstants(0, push, 0, sizeof(push));
+       rtrace("shader-pre-draw");
+       list->drawInstanced(3, 1, 0, 0);
+diff --git a/gtav/src/native/shaders/native_blit.hlsl b/gtav/src/native/shaders/native_blit.hlsl
+index d344a58..2d567e9 100644
+--- a/gtav/src/native/shaders/native_blit.hlsl
++++ b/gtav/src/native/shaders/native_blit.hlsl
+@@ -9,6 +9,8 @@ struct PushConstants {
+     float Scale;           // color resolves: value conversion between source and destination
+     uint Mode;             // color resolves: 1 = re-encode float channels as 7e3 bit patterns,
+                            // 3 = 2x nearest upscale (4x MSAA EDRAM read as a 1x surface)
++    float2 UVOrigin;       // resolves: UV of the source rectangle in the source texture
++    float2 UVScale;        // resolves: UV size of the source rectangle
+ };
+ 
+ [[vk::push_constant]] ConstantBuffer<PushConstants> g_Push;
+@@ -56,8 +58,11 @@ uint Float32To7e3(float f) {
+     return ((u + 0x7FFF + ((u >> 16) & 1)) >> 16) & 0x3FF;
+ }
+ 
+-float4 PSResolve(float4 position : SV_Position) : SV_Target {
+-    int2 source = (g_Push.Mode == 3 ? int2(position.xy) / 2 : int2(position.xy)) + g_Push.SourceMinusDest;
++float4 PSResolve(float2 uv : TEXCOORD0) : SV_Target {
++    // PanVK v7: a resolve draw that reads SV_Position trips the panfrost tiler (TILE_RANGE_FAULT),
++    // and a resolve that samples through the sampler hangs the job. Map the interpolated UV to the
++    // source texel rectangle by hand and fetch with Load instead.
++    int2 source = int2(g_Push.UVOrigin + uv * g_Push.UVScale);
+     float4 v = g_Textures[g_Push.TextureIndex].Load(int3(source, 0)) * g_Push.Scale;
+     if (g_Push.Mode == 1) {
+         // EDRAM holds 2_10_10_10_FLOAT and the guest resolves it as fixed 2_10_10_10: the raw

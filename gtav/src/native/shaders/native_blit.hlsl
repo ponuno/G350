@@ -1,5 +1,6 @@
 // gtav - native renderer: present blit (guest front buffer -> swapchain). Uses the backend's
-// pipeline layout: texture heap in set 0, samplers in set 3, descriptor indices as push constants.
+// pipeline layout: texture heap in set 0, samplers in set 1, descriptor indices as push constants.
+// (three sets: PanVK reports maxBoundDescriptorSets = 4)
 
 struct PushConstants {
     uint TextureIndex;
@@ -8,26 +9,42 @@ struct PushConstants {
     float Scale;           // color resolves: value conversion between source and destination
     uint Mode;             // color resolves: 1 = re-encode float channels as 7e3 bit patterns,
                            // 3 = 2x nearest upscale (4x MSAA EDRAM read as a 1x surface)
+    float2 UVOrigin;       // resolves: UV of the source rectangle in the source texture
+    float2 UVScale;        // resolves: UV size of the source rectangle
 };
 
 [[vk::push_constant]] ConstantBuffer<PushConstants> g_Push;
 Texture2D<float4> g_Textures[64] : register(t0, space0);
 Texture2D<uint4> g_UintTextures[64] : register(t0, space0);  // same heap, integer views (stencil)
-SamplerState g_Samplers[32] : register(s0, space3);
+SamplerState g_Samplers[32] : register(s0, space1);
 
-void VSMain(uint id : SV_VertexID, out float4 position : SV_Position, out float2 uv : TEXCOORD0) {
+// VSMain writes TEXCOORD1 at location 1 (TEXCOORD0 is at location 0). The resolve/depth entry
+// points are compiled on their own, and dxc would assign their only input TEXCOORD1 to location 0:
+// a mismatched interface that the Mali blob rejects with VK_ERROR_INITIALIZATION_FAILED. The
+// struct with an explicit location keeps the fragment input where the vertex shader writes it.
+struct ScreenPosIn {
+    [[vk::location(1)]] float4 screenPos : TEXCOORD1;
+};
+
+void VSMain(uint id : SV_VertexID, out float4 position : SV_Position, out float2 uv : TEXCOORD0,
+            out float4 screenPos : TEXCOORD1) {
     uv = float2((id << 1) & 2, id & 2);
     position = float4(uv * 2.0 - 1.0, 0.0, 1.0);  // Vulkan: y = -1 is the top of the target
+    // Pixel coordinates of this vertex in the destination viewport (UVOrigin/UVScale hold the
+    // viewport origin and size for resolve draws). A varying avoids the builtin SV_Position in
+    // the fragment shader, which trips the PanVK v7 tiler.
+    screenPos = float4((position.xy * 0.5 + 0.5) * g_Push.UVScale + g_Push.UVOrigin, 0.0, 1.0);
 }
 
-float4 PSMain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
+float4 PSMain(float2 uv : TEXCOORD0) : SV_Target {
     return float4(g_Textures[g_Push.TextureIndex].SampleLevel(g_Samplers[g_Push.SamplerIndex], uv, 0).rgb, 1.0);
 }
 
 // Depth resolve: copy depth texels (depth-aspect view of the depth target) into an R32_FLOAT
 // target; the resolve rectangle is the viewport, SourceMinusDest maps it back to the source.
-float PSDepth(float4 position : SV_Position) : SV_Target {
-    int2 source = int2(position.xy) + g_Push.SourceMinusDest;
+float PSDepth(ScreenPosIn i) : SV_Target {
+    float4 screenPos = i.screenPos;
+    int2 source = int2(screenPos.xy) + g_Push.SourceMinusDest;
     float d = g_Textures[g_Push.TextureIndex].Load(int3(source, 0)).r;
     if (g_Push.Mode == 2) {
         // D24FS8 source: the Xbox stores depth as 20e4 (20-bit mantissa, truncated, as Xenia's
@@ -55,8 +72,13 @@ uint Float32To7e3(float f) {
     return ((u + 0x7FFF + ((u >> 16) & 1)) >> 16) & 0x3FF;
 }
 
-float4 PSResolve(float4 position : SV_Position) : SV_Target {
-    int2 source = (g_Push.Mode == 3 ? int2(position.xy) / 2 : int2(position.xy)) + g_Push.SourceMinusDest;
+float4 PSResolve(ScreenPosIn i) : SV_Target {
+    float4 screenPos = i.screenPos;
+    // PanVK v7: a resolve draw that reads the builtin SV_Position trips the panfrost tiler
+    // (TILE_RANGE_FAULT). Use the interpolated position varying instead, which carries the same
+    // pixel-centre coordinates but does not activate that path.
+    int2 dest = int2(screenPos.xy);
+    int2 source = (g_Push.Mode == 3 ? dest / 2 : dest) + g_Push.SourceMinusDest;
     float4 v = g_Textures[g_Push.TextureIndex].Load(int3(source, 0)) * g_Push.Scale;
     if (g_Push.Mode == 1) {
         // EDRAM holds 2_10_10_10_FLOAT and the guest resolves it as fixed 2_10_10_10: the raw
@@ -83,8 +105,9 @@ uint Float32To20e4(float f) {
 // Depth resolve as the raw D24S8 word, for guests that fetch it through an 8888 view: the
 // texel components (x = stencil, y..w = depth bits 0-7, 8-15, 16-23) are written already
 // swizzled ZYXW, the swizzle GTA V samples it with. Mode 1: float24 depth (k_24_8_FLOAT).
-float4 PSDepthPack(float4 position : SV_Position) : SV_Target {
-    int2 source = int2(position.xy) + g_Push.SourceMinusDest;
+float4 PSDepthPack(ScreenPosIn i) : SV_Target {
+    float4 screenPos = i.screenPos;
+    int2 source = int2(screenPos.xy) + g_Push.SourceMinusDest;
     float depth = g_Textures[g_Push.TextureIndex].Load(int3(source, 0)).r;
     uint stencil = g_UintTextures[g_Push.SamplerIndex].Load(int3(source, 0)).r & 0xFF;
     uint d = g_Push.Mode == 1 ? Float32To20e4(depth) : uint(saturate(depth) * 16777215.0 + 0.5);
