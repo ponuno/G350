@@ -3,13 +3,15 @@
 # Trace resolves with eviction enabled and 32 slots reserved for render surfaces.
 # Choose one experiment per process. Presence flags must be unset, even "0" enables them.
 mode=${1:-control}
-unset GTAV_GR52_SERIAL_DRAW GTAV_GR52_SNAPSHOT_SETS
+unset GTAV_GR52_SERIAL_DRAW GTAV_GR52_SNAPSHOT_SETS GTAV_GR52_SPLIT_PITCH GTAV_GR52_TRANSFER
 case "$mode" in
   control) ;;
+  pitch) export GTAV_GR52_SPLIT_PITCH=1 ;;
+  transfer) export GTAV_GR52_TRANSFER=1 ;;
   serial) export GTAV_GR52_SERIAL_DRAW=1 ;;
   snapshot) export GTAV_GR52_SNAPSHOT_SETS=1 ;;
   both) export GTAV_GR52_SERIAL_DRAW=1 GTAV_GR52_SNAPSHOT_SETS=1 ;;
-  *) echo "Usage: $0 [control|snapshot|serial|both]" >&2; exit 2 ;;
+  *) echo "Usage: $0 [control|pitch|transfer|snapshot|serial|both]" >&2; exit 2 ;;
 esac
 BASE=/storage/roms/gtav
 CAND=$BASE/runtime_candidate27

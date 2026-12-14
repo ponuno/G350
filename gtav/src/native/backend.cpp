@@ -1716,7 +1716,8 @@ struct RenderTarget {
   float scale = 1.0f;       // --gtav_native_render_scale (full-width single-sampled targets)
   uint32_t descriptor = 0;  // sampled view (single-sample color targets only)
   uint64_t written = 0;     // order of the last draw/clear into it (MsaaAlias)
-  uint64_t last_frame = 0;  // guest frame that last bound it (EvictTargets)
+  uint64_t last_frame = 0;  // backend frame that last bound it (EvictTargets)
+  uint64_t generation = 0;  // distinguishes allocations even when descriptor indices are recycled
   std::unique_ptr<RenderFramebuffer> alias_fb;  // MsaaAlias copies into it; retired with the texture
   std::unique_ptr<RenderTextureView> view;
   uint32_t stencil_descriptor = 0;  // depth targets: R8_UINT view of the stencil aspect
@@ -2727,6 +2728,8 @@ struct Backend::Impl {
   // the 1x target is bound after the MSAA one was written, the MSAA samples (averaged per pixel,
   // exact for fills) are carried over at 2x2 per pixel.
   uint64_t target_serial = 0;
+  uint64_t target_generation = 0;
+  bool split_pitch = false, transfer_resolves = false;
   uint32_t msaa_alias_logged = 0;
   // Once a pair is seen, draws into the 4x MSAA surface go straight to the 1x alias at twice the
   // resolution (color and depth), so the 1x pass sees them exactly: GTA V's water pre-pass writes
@@ -3225,10 +3228,10 @@ struct Backend::Impl {
   uint32_t msaa_draws_frames = 0;  // --gtav_native_msaa_draws countdown
   std::string seq_note;
 
-  void Transition(RenderCommandList* list, RenderTexture* t, RenderTextureLayout layout) {
+  void Transition(RenderCommandList* list, RenderTexture* t, RenderTextureLayout layout, bool force = false) {
     if (!pending_clears.empty() && layout != RenderTextureLayout::COLOR_WRITE) FlushClearsOf(list, t);
     auto& cur = layouts[t];
-    if (cur == layout) return;
+    if (cur == layout && !force) return;
     if (pass_stats) {
       bool attached = false;
       for (auto* c : bound_color) attached |= c && c->texture.get() == t;
@@ -3271,6 +3274,10 @@ struct Backend::Impl {
 
   bool Init(RenderDevice* dev) {
     device = dev;
+    split_pitch = std::getenv("GTAV_GR52_SPLIT_PITCH") != nullptr;
+    transfer_resolves = std::getenv("GTAV_GR52_TRANSFER") != nullptr;
+    if (split_pitch || transfer_resolves)
+      REXLOG_INFO("[gr52] split_pitch={} transfer={}", split_pitch, transfer_resolves);
     snapshot_sets = std::getenv("GTAV_GR52_SNAPSHOT_SETS") != nullptr;
     trace_sets = std::getenv("GTAV_RESOLVE_TRACE") != nullptr;
     if (trace_sets || snapshot_sets || SerializeMaliDraws())
@@ -3829,9 +3836,13 @@ struct Backend::Impl {
       format = 0;
     }
     uint64_t key = uint64_t(base) | uint64_t(format) << 12 | uint64_t(depth) << 16 | uint64_t(msaa) << 31;
+    // Limit this experiment to the two observed surfaces. A global pitch key
+    // previously exhausted memory on G350. Leave the legacy alias bits unchanged.
+    if (split_pitch && !msaa && ((!depth && base == 0 && format == 0) || (depth && base == 0x20)))
+      key |= uint64_t(pitch) << 40;
     auto& t = targets[key];
     t.last_frame = frame;
-    // Not keyed by pitch: under predicated tiling the guest names the same surface at several
+    // Normally shared across pitches: under predicated tiling the guest names the same surface at several
     // pitches across frames, and a pitch-keyed cache allocated a fresh ~3 MB target for each name
     // every frame during the world transition (45 targets, ~150 MB a frame, the OOM peak). Grow the
     // one target to the widest pitch seen; draws/scissors still use their own pitch.
@@ -3843,14 +3854,60 @@ struct Backend::Impl {
     height = std::min(std::max({height, t.height, 720u}), kMaxTargetRows);
     // Grown targets keep their contents: GTA binds a taller color target with the scene's depth
     // (e.g. the fog pass), and recreating the depth empty let distant fog meshes cover everything.
+    // Allocate before detaching anything. On OOM keep the previous dimensions,
+    // scale, framebuffer cache, sampled views and descriptors together.
+    RenderTarget next{};
+    next.last_frame = frame;
+    next.format = depth ? kDepthFormat : ColorFormat(regs::ColorFormat(format));
+    next.width = width;
+    next.height = height;
+    next.msaa = msaa;
+    next.depth = depth;
+    // Render scale: on this 1 GB board the world transition's targets alone peak near 300 MB, so
+    // the scale applies to the 640-wide scene/shadow targets too (--gtav_native_scaled_target_min,
+    // default 640; 1280 was the original full-resolution-only rule).
+    const auto min_pitch = uint32_t(std::max(16, REXCVAR_GET(gtav_native_scaled_target_min)));
+    next.scale = !msaa && pitch >= min_pitch ? rs : 1.0f;
+    RenderMultisampling ms(SampleCount(msaa));
+    const uint32_t tw = Sz(next.width, next.scale), th = Sz(next.height, next.scale);
+    // Reuse a recycled texture of the exact shape (see target_pool): the transition allocates
+    // dozens of targets a frame and the allocator churn was the OOM peak.
+    next.texture = TakeTargetTexture(tw, th, next.msaa, next.format, depth);
+    if (!next.texture)
+      next.texture = device->createTexture(depth ? RenderTextureDesc::DepthTarget(tw, th, next.format, ms)
+                                                 : RenderTextureDesc::ColorTarget(tw, th, next.format, ms));
+    if (!next.texture) {
+      // The 1 GB board runs out of GPU memory during loading; the Mali driver then returns null.
+      // Using that target faulted the GPU (DATA_INVALID_FAULT) right after a failed 264-page
+      // allocation. Keep the previous target if there is one and let the draw be skipped.
+      static uint32_t target_oom_logged = 0;
+      if (target_oom_logged++ < 8)
+        REXLOG_WARN("[native] target {:03X} {}x{} format {}: allocation failed at frame {} - draws skipped",
+                    base, tw, th, uint32_t(next.format), frame);
+      return nullptr;  // leave the old target intact for later, smaller requests
+    }
+    if (!msaa) {
+      next.view = next.texture->createTextureView(RenderTextureViewDesc::Texture2D(next.format));
+      if (depth)
+        next.stencil_view = next.texture->createTextureView(RenderTextureViewDesc::Texture2D(RenderFormat::R8_UINT));
+      if (!next.view || (depth && !next.stencil_view)) {
+        REXLOG_WARN("[native] target {:03X} {}x{}: view allocation failed at frame {}", base, tw, th, frame);
+        layouts.erase(next.texture.get());
+        return nullptr;
+      }
+    }
     std::unique_ptr<RenderTexture> old_texture;
-    uint32_t old_width = t.width, old_height = t.height;
+    const uint32_t old_w = Sz(t.width, t.scale), old_h = Sz(t.height, t.scale);
+    const uint32_t copy_w = std::min(old_w, Sz(t.width, next.scale));
+    const uint32_t copy_h = std::min(old_h, Sz(t.height, next.scale));
+    const uint64_t old_generation = t.generation;
+    const uint32_t old_slot = t.descriptor;
     if (t.texture && pending_clears.count(&t) && grow_list) FlushClears(grow_list, &t);
     if (t.texture) {
       if (grow_logged_ < 32) {
         grow_logged_++;
-        REXLOG_INFO("[native] target {:03X} fmt {} depth {} pitch {} grows {} -> {} rows", base, format, depth, pitch,
-                    t.height, height);
+        REXLOG_INFO("[native] target {:03X} fmt {} depth {} pitch {} grows {}x{} -> {}x{}", base, format, depth, pitch,
+                    t.width, t.height, width, height);
       }
       old_texture = std::move(t.texture);
       if (auto it = fetch_input_sets.find(old_texture.get()); it != fetch_input_sets.end()) {
@@ -3872,26 +3929,8 @@ struct Backend::Impl {
       dead_views.push_back(std::move(t.stencil_view));
       if (t.alias_fb) dead_framebuffers.push_back(std::move(t.alias_fb));
     }
-    t = RenderTarget{};
-    t.format = depth ? kDepthFormat : ColorFormat(regs::ColorFormat(format));
-    t.width = width;
-    t.height = height;
-    t.msaa = msaa;
-    t.depth = depth;
-    // Render scale: on this 1 GB board the world transition's targets alone peak near 300 MB, so
-    // the scale applies to the 640-wide scene/shadow targets too (--gtav_native_scaled_target_min,
-    // default 640; 1280 was the original full-resolution-only rule).
-    t.scale = rs != 1.0f && !msaa && pitch >= uint32_t(std::max(16, REXCVAR_GET(gtav_native_scaled_target_min)))
-                  ? rs
-                  : 1.0f;
-    RenderMultisampling ms(SampleCount(msaa));
-    const uint32_t tw = Sz(t.width, t.scale), th = Sz(t.height, t.scale);
-    // Reuse a recycled texture of the exact shape (see target_pool): the transition allocates
-    // dozens of targets a frame and the allocator churn was the OOM peak.
-    t.texture = TakeTargetTexture(tw, th, t.msaa, t.format, depth);
-    if (!t.texture)
-      t.texture = device->createTexture(depth ? RenderTextureDesc::DepthTarget(tw, th, t.format, ms)
-                                              : RenderTextureDesc::ColorTarget(tw, th, t.format, ms));
+    t = std::move(next);
+    t.generation = ++target_generation;
     static const uint32_t target_dbg = [] {
       const char* e = std::getenv("GTAV_TARGET_DBG");
       return e ? uint32_t(std::strtoul(e, nullptr, 16)) : 0u;
@@ -3901,48 +3940,38 @@ struct Backend::Impl {
                   "host {}x{} grow {} tex {}",
                   base, frame, width, height, pitch, format, depth, msaa, t.scale, tw, th, old_texture != nullptr,
                   fmt::ptr(t.texture.get()));
-    if (!t.texture) {
-      // The 1 GB board runs out of GPU memory during loading; the Mali driver then returns null.
-      // Using that target faulted the GPU (DATA_INVALID_FAULT) right after a failed 264-page
-      // allocation. Keep the previous target if there is one and let the draw be skipped.
-      static uint32_t target_oom_logged = 0;
-      if (target_oom_logged++ < 8)
-        REXLOG_WARN("[native] target {:03X} {}x{} format {}: allocation failed at frame {} - draws skipped",
-                    base, tw, th, uint32_t(t.format), frame);
-      if (old_texture) {
-        t.texture = std::move(old_texture);
-        t.width = old_width;
-        t.height = old_height;
-        return &t;
-      }
-      // No old texture either: the target is unusable. Callers treat nullptr as "skip this draw".
-      return nullptr;
-    }
     if (!depth && !msaa) ZeroTexture(grow_list, t.texture.get(), t.format, tw, th);
     if (old_texture && grow_list) {
       Transition(grow_list, old_texture.get(), RenderTextureLayout::COPY_SOURCE);
-      Transition(grow_list, t.texture.get(), RenderTextureLayout::COPY_DEST);
-      RenderBox box(0, 0, int32_t(Sz(std::min(old_width, t.width), t.scale)),
-                    int32_t(Sz(std::min(old_height, t.height), t.scale)));
+      // ZeroTexture may already have written the destination in COPY_DEST.
+      Transition(grow_list, t.texture.get(), RenderTextureLayout::COPY_DEST, true);
+      // vkCmdCopyImage does not rescale. Bound the raw overlap by BOTH physical
+      // allocations, especially when a pitch change crossed scaled_target_min.
+      RenderBox box(0, 0, int32_t(std::min(copy_w, tw)), int32_t(std::min(copy_h, th)));
       grow_list->copyTextureRegion(RenderTextureCopyLocation::Subresource(t.texture.get()),
                                    RenderTextureCopyLocation::Subresource(old_texture.get()), 0, 0, 0, &box);
-      layouts.erase(old_texture.get());
     }
     if (old_texture) {
       layouts.erase(old_texture.get());
       dead_textures.push_back(std::move(old_texture));
     }
     if (msaa == 0) {  // sampled by resolves (depth through its depth aspect)
-      t.view = t.texture->createTextureView(RenderTextureViewDesc::Texture2D(t.format));
       t.descriptor = AllocDescriptor();
       BindTexture(t.descriptor, t.texture.get(),
-                              depth ? RenderTextureLayout::DEPTH_READ : RenderTextureLayout::SHADER_READ, t.view.get());
+                  depth ? RenderTextureLayout::DEPTH_READ : RenderTextureLayout::SHADER_READ, t.view.get());
       if (depth) {
-        t.stencil_view = t.texture->createTextureView(RenderTextureViewDesc::Texture2D(RenderFormat::R8_UINT));
         t.stencil_descriptor = AllocDescriptor();
         BindTexture(t.stencil_descriptor, t.texture.get(), RenderTextureLayout::DEPTH_READ,
                                 t.stencil_view.get());
       }
+    }
+    if (trace_sets) {
+      std::fprintf(stderr, "[gr52-target] backend=%llu base=%03X depth=%u pitch=%u fmt=%u "
+                           "old=%llu/%u/%ux%u new=%llu/%u/%ux%u scale=%.3f\n",
+                   (unsigned long long)frame, base, unsigned(depth), pitch, uint32_t(t.format),
+                   (unsigned long long)old_generation, old_slot, old_w, old_h,
+                   (unsigned long long)t.generation, t.descriptor, tw, th, double(t.scale));
+      std::fflush(stderr);
     }
     return &t;
   }
@@ -4434,6 +4463,18 @@ struct Backend::Impl {
     key = Hash(&count, 4, key);
     auto& fb = framebuffers[key];
     if (!fb) {
+      if (trace_sets && count) {
+        // Plume sizes the framebuffer from its first color attachment.
+        uint32_t w = Sz(color[0]->width, color[0]->scale), h = Sz(color[0]->height, color[0]->scale);
+        auto check_extent = [&](RenderTarget* other) {
+          const uint32_t ow = Sz(other->width, other->scale), oh = Sz(other->height, other->scale);
+          if (ow < w || oh < h)
+            REXLOG_ERROR("[gr52] undersized attachment backend={} color0={} {}x{} other={} {}x{} depth={}",
+                         frame, color[0]->generation, w, h, other->generation, ow, oh, other->depth);
+        };
+        for (uint32_t i = 1; i < count; ++i) check_extent(color[i]);
+        if (depth) check_extent(depth);
+      }
       RenderFramebufferDesc desc(attachments, count, depth ? depth->texture.get() : nullptr);
       fb = device->createFramebuffer(desc);
       static uint32_t fb_dbg_n = 0;
@@ -4641,10 +4682,15 @@ struct Backend::Impl {
       if (color[i]->height < tallest) {
         auto c = regs::Color(r, int(i));
         color[i] = Target(c.base, uint32_t(c.format), false, surface.pitch, surface.msaa, tallest);
+        if (!color[i]) {
+          *depth = nullptr;
+          return 0;
+        }
       }
     if (*depth && (*depth)->height < tallest) {
       auto d = regs::Depth(r);
       *depth = Target(d.base, d.float24, true, surface.pitch, surface.msaa, tallest);
+      if (!*depth) return 0;
     }
     return count;
   }
@@ -7609,6 +7655,30 @@ struct Backend::Impl {
     return target.second.get();
   }
 
+  // Only bypass PSResolve when its Load, multiplier and output format are an
+  // identity operation. Use the same rounded endpoints as its viewport.
+  bool TransferResolve(RenderCommandList* list, RenderTarget& src, ResolvedTexture& dst,
+                       uint32_t x1, uint32_t y1, uint32_t x2, uint32_t y2, uint32_t px, uint32_t py) {
+    if (src.depth || src.msaa || src.format != dst.format || src.scale != dst.scale ||
+        dst.mips != 1 || dst.layers != 1 || src.float_data || !src.texture || !dst.texture)
+      return false;
+    const float s = src.scale;
+    const int32_t left = Sc(x1, s), top = Sc(y1, s), right = Sc(x2, s), bottom = Sc(y2, s);
+    const int32_t dx = Sc(px, s), dy = Sc(py, s);
+    if (right <= left || bottom <= top || right > int32_t(Sz(src.width, s)) ||
+        bottom > int32_t(Sz(src.height, s)) || dx + right - left > int32_t(Sz(dst.width, s)) ||
+        dy + bottom - top > int32_t(Sz(dst.height, s)))
+      return false;
+    Transition(list, src.texture.get(), RenderTextureLayout::COPY_SOURCE);
+    // A freshly zeroed destination may already be in COPY_DEST. Order that write
+    // before overlapping transfer writes even if the layout would not change.
+    Transition(list, dst.texture.get(), RenderTextureLayout::COPY_DEST, true);
+    RenderBox box(left, top, right, bottom, 0, 1);
+    list->copyTextureRegion(RenderTextureCopyLocation::Subresource(dst.texture.get()),
+                            RenderTextureCopyLocation::Subresource(src.texture.get()), dx, dy, 0, &box);
+    return true;
+  }
+
   void Resolve(RenderCommandList* list, const FramePacket& f, const ResolveCommand& rc) {
     // Isolation diagnostic: skip every resolve (see GTAV_NATIVE_SKIP_ALL_DRAWS).
     static const bool skip_all_resolves = std::getenv("GTAV_NATIVE_SKIP_ALL_RESOLVES") != nullptr;
@@ -7806,8 +7876,20 @@ struct Backend::Impl {
       Transition(list, scratch.texture.get(), RenderTextureLayout::SHADER_READ);
       src_descriptor = scratch.descriptor;
     }
+    if (rtrace_on) {
+      const auto edram = depth_resolve ? regs::Depth(r).base : regs::Color(r, int(source)).base;
+      std::fprintf(stderr, "[gr52-src] guest=%llu rt=%u base=%03X pitch=%u gen=%llu slot=%u "
+                           "host=%ux%u dst=%08X dst_slot=%u dst_created=%llu\n",
+                   (unsigned long long)f.index, source, uint32_t(edram), uint32_t(surface.pitch),
+                   (unsigned long long)src->generation, src_descriptor, Sz(src->width, s), Sz(src->height, s),
+                   base, dst.descriptor, (unsigned long long)dst.created_frame);
+      std::fflush(stderr);
+    }
     bool in_pass = false;
-    if (shader_copy && !depth_resolve && s == 1.0f &&
+    if (transfer_resolves && shader_copy && !depth_resolve && !subresources &&
+        TransferResolve(list, *src, dst, x1, y1, x2, y2, px, py)) {
+      rtrace("transfer");
+    } else if (shader_copy && !depth_resolve && s == 1.0f &&
         FetchResolve(list, r, src, int(source), dst, dst_format, x1, y1, x2, y2, px, py)) {
       rtrace("fetch");
       in_pass = true;  // copied inside the source's render pass, which goes on
@@ -7903,10 +7985,10 @@ struct Backend::Impl {
         auto lock = MaliDrawLock();
         if (rtrace_on) {
           std::fprintf(stderr, "[gr52] guest=%llu backend=%llu src=%u dst=%u free=%u pending=%zu active=%u "
-                               "bound_writes=%u snapshots=%zu\n",
+                               "bound_writes=%u snapshots=%zu fb=%p size=%ux%u\n",
                        (unsigned long long)f.index, (unsigned long long)frame, src_descriptor, dst.descriptor,
                        AvailableDescriptors(), pending_pipelines.size(), active_graphics_compiles.load(),
-                       bound_writes, old_sets.size());
+                       bound_writes, old_sets.size(), static_cast<void*>(fb), fb->getWidth(), fb->getHeight());
         }
         rtrace("shader-pre-draw");
         list->drawInstanced(3, 1, 0, 0);
@@ -8591,6 +8673,9 @@ void Backend::FrameComplete(uint32_t slot) {
   }
   p.dead_framebuffers.clear();
   p.dead_views.clear();
+  // A later allocation can reuse a retired object's address. Its first
+  // transition must not be skipped on the strength of the old layout.
+  for (const auto& texture : p.dead_textures) impl_->layouts.erase(texture.get());
   p.dead_textures.clear();
   p.dead_buffers.clear();
   // Resolves the CPU may read (--gtav_native=on): into guest memory now that the GPU wrote them.

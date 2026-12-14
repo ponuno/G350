@@ -15,6 +15,8 @@ over SSH. Leave offscreen capture enabled to keep Wayland presentation out of th
 | Command | What changes |
 | --- | --- |
 | `sh run_gr52_evicttest.sh control` | Trace the existing guard path with the new binary. |
+| `sh run_gr52_evicttest.sh pitch` | Separate pitches for single-sample color base 000 (storage format 0) and depth base 020. |
+| `sh run_gr52_evicttest.sh transfer` | Use image copies for compatible single-sample color resolves, preserving the destination outside the rectangle. |
 | `sh run_gr52_evicttest.sh snapshot` | Copy bound texture and sampler sets on first write and keep older versions through the frame fence. |
 | `sh run_gr52_evicttest.sh serial` | Use a single mutex for backend graphics pipeline creation and indexed and non-indexed draws. |
 | `sh run_gr52_evicttest.sh both` | Enable both experiments. |
@@ -47,3 +49,21 @@ Compare the last matching pre/post markers. Repeat any apparent success through
 guest frame 2500 and inspect the shot requested after 1800. A changed failure
 point alone is inconclusive. Serial changes compiler throughput and timing, and
 does not serialize unrelated driver calls. Snapshot covers sets 0 and 1 only.
+
+## Target growth and partial resolves
+
+Both serial and snapshot crashed on eb5936b with sampled indices 69 and 224.
+Use control on the new binary first, then pitch and transfer separately.
+All modes include the growth, layout retirement and allocation failure fixes.
+Pitch mode changes memory use, allocation order and sharing between pitches.
+Transfer mode leaves conversions, depth, MSAA, mip chains and cubes on their
+existing paths. Look for an rtrace transfer line followed by post-branch.
+A later crash on a conversion draw still needs investigation.
+
+The trace prints flags in hexadecimal. 111 selects color slot 1 (0x111 & 7).
+Read [gr52-src] in stderr to identify its actual EDRAM base, guest pitch,
+host dimensions and generation. Match gen to the first field of new in
+[gr52-target]. Both old and new use generation/descriptor/host-size.
+Generation numbers are local to the backend instance. A repeated descriptor
+number alone does not establish texture identity. Check the log for
+undersized attachment warnings. The framebuffer address is the Plume wrapper.
