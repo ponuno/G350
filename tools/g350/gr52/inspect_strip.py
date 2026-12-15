@@ -25,6 +25,13 @@ def inspect(path):
         raise ValueError("Strip dimensions or byte length disagree with index.txt")
     high = sum(any(int(i) >= 64 for i in re.findall(r">(\d+)", line)) for line in draws)
     print(f"{path.name}  {lines[0].split()[0]}  draws={len(draws)}  draws with index >=64: {high}")
+    nulls = [re.findall(r" s[0-9]+=([0-9A-F]{8})/null", line) for line in draws]
+    null_draws = sum(any(addr != "00000000" for addr in row) for row in nulls)
+    local_draws = sum(any(int(i) >= 256 for i in re.findall(r"/([0-9]+)>", line)) for line in draws)
+    print(f"Draws with nonzero address bound to null: {null_draws}  with local images: {local_draws}")
+    for line in lines:
+        if " limit_misses=" in line:
+            print(line)
     print("pair draw  EDRAM -> destination   distinct RGB (src/dst)   last PS before resolve")
     shaders = {}
     for line in draws:

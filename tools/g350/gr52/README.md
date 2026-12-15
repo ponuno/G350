@@ -6,6 +6,50 @@ guest frame 1402. Frame 1403 completed 13 shader draws before the crash.
 The backend counter increments at entry to Execute, whereas rtrace uses the
 guest frame index. In this run backend 1404 corresponds to guest 1403.
 
+## Local guest textures after 040e511
+
+The combined frame 1856 capture preserved recognizable geometry on all
+four targets. All 1015 guest draws used uploaded indices below 64. Yet
+1000 had a nonzero fetch address mapped to a fallback. Configured fetches
+can be unused. The lighting preview at pair 37 had a single RGB color,
+and both previews of pair 59 were black. Remapping an existing binding
+cannot recover a texture whose upload was deferred.
+
+From the repo root, refresh both Plume files, rebuild, and deploy the
+candidate and runner together. Keep the original spirv_bda.
+
+```sh
+cp patches/plume/plume_vulkan.h patches/plume/plume_vulkan.cpp thirdparty/plume/
+cmake --build build-g350 --target gtav_fast -j 12
+```
+
+Start with `sh run_gr52_evicttest.sh boundary-local`. Look for
+`local_textures=true`, `one=1` and `[gr52-local]`. Collect the entire
+`runtime_candidate27/logs/gr52_local/` directory, including shots. If
+needed, compare separate launches against the existing boundary-mrt run.
+
+| Mode | Guest texture cache | Depth resolves | Output under logs |
+| --- | --- | --- | --- |
+| boundary-mrt | global slots | skipped | gr52_strip64 |
+| boundary-local | local IDs | skipped | gr52_local |
+| boundary-mrt-depth | global slots | enabled | gr52_mrt_depth |
+| boundary-local-depth | local IDs | enabled | gr52_local_depth |
+
+In local mode cached guest textures bypass the global slot reserve and
+descriptor-pressure eviction. The existing byte-budget eviction remains.
+This can increase memory use, upload time and descriptor-set creation.
+Local IDs 256–2303 in draws.txt are CPU references for one frame. Only
+the value after > goes to a shader. A pair like 318>9 is expected.
+limit_misses counts requests beyond 2048 local views. deferred counts
+reserve-based deferrals only. Other failures and unresolved cubes can
+still yield nulls. The uploaded indices must remain below 64.
+
+Compare `src_range` and `dst_range` in index.txt for pairs 06–13, 28,
+37 and 59. Each comma-separated interval covers one stored channel in
+RGBA order over finite preview samples before absolute value and clipping.
+Only present channels are listed. HDR data above one clips to white in
+pairs.ppm, and the preview omits alpha.
+
 ## Combined GR52 test after PR 9
 
 On GR52, multiViewport is disabled and maxViewports is 1. In the 1856
