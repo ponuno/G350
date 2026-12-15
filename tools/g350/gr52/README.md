@@ -460,3 +460,25 @@ The following wall times in ms/frame sum to total within rounding.
 
 These intervals measure the render thread. GPU work overlaps CPU work.
 Do not add hitch counters, cache misses or GPU timestamps to this total.
+
+### Bulk compact-set writes
+
+Refresh all three Plume files before building. The descriptor set virtual
+interface changed, so rebuild its consumers together.
+
+```sh
+cp patches/plume/{plume_render_interface.h,plume_vulkan.h,plume_vulkan.cpp} thirdparty/plume/
+cmake --build build-g350 --target gtav_fast -j 12
+```
+
+Deploy the candidate and runner together. Keep the existing detail shaders.
+Compare visible direct-fast and direct-bulk runs on this same binary.
+The latter enables GTAV_GR52_BULK_SETS. It writes the identical 256 slots
+in one Vulkan update per newly allocated compact set, including the null
+tail. Other layouts and unsupported implementations retain scalar writes.
+
+Compare [gr52-sets] samples at the same guest frames. bulk should equal
+sets in direct-bulk and be zero in direct-fast. compact_ms includes index
+mapping, set allocation and initialization. It is part of draw_ms. Both
+are single-frame values sampled every 30 frames. Compare [gr52-budget]
+averages separately and check the visible scene for rendering changes.

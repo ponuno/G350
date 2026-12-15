@@ -87,6 +87,14 @@ namespace plume {
         virtual void setTexture(uint32_t descriptorIndex, const RenderTexture *texture, RenderTextureLayout textureLayout, const RenderTextureView *textureView = nullptr) = 0;
         virtual void setSampler(uint32_t descriptorIndex, const RenderSampler *sampler) = 0;
         virtual void setAccelerationStructure(uint32_t descriptorIndex, const RenderAccelerationStructure *accelerationStructure) = 0;
+
+        // Optional full sampled-image array write. False leaves the set untouched.
+        struct TextureBinding {
+            RenderTexture *texture;
+            RenderTextureLayout layout;
+            RenderTextureView *view;
+        };
+        virtual bool trySetTextureArray(const TextureBinding *, uint32_t) { return false; }
     };
 
     struct RenderSwapChain {

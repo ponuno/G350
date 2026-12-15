@@ -3124,11 +3124,10 @@ struct Backend::Impl {
   // Fixed-size sets 0 and 1 have no UPDATE_AFTER_BIND. In snapshot mode copy a
   // bound set on its first subsequent write. A burst of writes before the next
   // bind needs just one copy. Keep old versions until the frame fence signals.
-  struct ImageBinding {
-    RenderTexture* texture;
-    RenderTextureLayout layout;
-    RenderTextureView* view;
-  };
+  using ImageBinding = RenderDescriptorSet::TextureBinding;
+  bool bulk_sets = false, profile_sets = false;
+  unsigned bulk_writes = 0;
+  double compact_ms = 0;
   ImageBinding images[kTextureDescriptors]{};
   RenderSampler* sampler_bindings[kSamplerDescriptors]{};
   bool snapshot_sets = false, trace_sets = false;
@@ -3209,9 +3208,19 @@ struct Backend::Impl {
       auto set = builder.create(device);
       if (!set) return nullptr;
       // Fixed layout, no PARTIALLY_BOUND. Initialize even the unused tail.
-      for (uint32_t i = 0; i < kTextureDescriptors; ++i) {
-        const auto& b = GuestBinding(i < next ? source[i] : kNull2D);
-        set->setTexture(i, b.texture, b.layout, b.view);
+      bool written = false;
+      if (bulk_sets) {
+        std::array<ImageBinding, kTextureDescriptors> entries;
+        entries.fill(GuestBinding(kNull2D));
+        for (uint32_t i = 0; i < next; ++i) entries[i] = GuestBinding(source[i]);
+        written = set->trySetTextureArray(entries.data(), kTextureDescriptors);
+        if (written) ++bulk_writes;
+      }
+      if (!written) {
+        for (uint32_t i = 0; i < kTextureDescriptors; ++i) {
+          const auto& b = GuestBinding(i < next ? source[i] : kNull2D);
+          set->setTexture(i, b.texture, b.layout, b.view);
+        }
       }
       compact_set = set.get();
       old_sets.push_back(std::move(set));
@@ -3376,6 +3385,8 @@ struct Backend::Impl {
 
   bool Init(RenderDevice* dev) {
     device = dev;
+    bulk_sets = std::getenv("GTAV_GR52_BULK_SETS") != nullptr;
+    profile_sets = std::getenv("GTAV_GR52_TIMING") != nullptr;
     local_textures = std::getenv("GTAV_GR52_LOCAL_TEXTURES") != nullptr;
     guest64 = local_textures || std::getenv("GTAV_GR52_GUEST64") != nullptr;
     if (local_textures) REXLOG_INFO("[gr52] local_textures=true max_local={}", kMaxLocalImages);
@@ -6540,7 +6551,12 @@ struct Backend::Impl {
       if (highest >= 64) {
         ++high_draws;
         if (guest64) {
-          guest_set = CompactGuestTextures(sc);
+          if (profile_sets) {
+            ScopedMs timer{compact_ms};
+            guest_set = CompactGuestTextures(sc);
+          } else {
+            guest_set = CompactGuestTextures(sc);
+          }
           if (!guest_set) {
             REXLOG_ERROR("[gr52] guest64 mapping failed guest={} max={}", f.index, highest);
             skip_draw("guest64 mapping failed");
@@ -8568,6 +8584,8 @@ RenderTexture* Backend::Execute(const FramePacket& f, RenderCommandList* list, u
   s.draws_this_frame = 0;
   s.scene = {};
   s.previous_vs = s.previous_ps = 0;
+  s.bulk_writes = 0;
+  s.compact_ms = 0;
   s.high_draws = s.compact_sets = s.max_guest_slot = 0;
   s.PreHash();
   if (int threads = REXCVAR_GET(gtav_native_convert_threads); threads > 0 && !s.converter_pool)
@@ -8781,6 +8799,9 @@ RenderTexture* Backend::Execute(const FramePacket& f, RenderCommandList* list, u
                                    f.index, s.local_images.size(), s.local_misses, s.compact_sets,
                                    s.stat_textures, s.scene.deferred, s.AvailableDescriptors());
     REXLOG_INFO("[gr52-local] {}", stats);
+    if (s.profile_sets)
+      REXLOG_INFO("[gr52-sets] guest={} sets={} bulk={} compact_ms={:.2f} draw_ms={:.2f}",
+                  f.index, s.compact_sets, s.bulk_writes, s.compact_ms, s.t_draw);
     if (s.strip.active) s.strip.index += stats + "\n";
   }
   if (s.resolve_boundary && f.index % 30 == 0) {
