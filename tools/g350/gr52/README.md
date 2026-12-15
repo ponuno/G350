@@ -416,8 +416,12 @@ A successful still image does not establish live presentation.
 
 Keep hdr_detail.spv and skip_772.spv beside the runner. From SSH run
 `sh run_gr52_evicttest.sh direct` with ES on workspace 1. This keeps the
-SDK headless while the native Vulkan window presents. The runner moves
-only its GTA V window to gr52-game, focuses it and enables fullscreen.
+SDK headless while the native Vulkan window presents. The runner matches
+the exact app_id gtav_fast_candidate and title GTA V, moves the window
+to gr52-game, focuses it and enables fullscreen. The launch PID is used
+for process management only. Verify the window is visible and focused
+before comparing FPS. A covered window can stall presentation and give
+misleadingly high frame rates.
 It waits for game exit. Ctrl+C requests termination. On exit it returns
 to workspace 1 if gr52-game still has focus. The input_hold script remains
 enabled for comparable runs. Check temperatures during the test.
