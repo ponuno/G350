@@ -3054,6 +3054,8 @@ struct Backend::Impl {
   void EvictTextures() {
     if (std::getenv("GTAV_NATIVE_NO_EVICT") != nullptr) return;  // see EvictTargets
     EvictTexturesOverBudget();
+    // In local mode cache eviction cannot release global descriptor slots.
+    if (local_textures) return;
     auto available = [&] { return AvailableDescriptors(); };
     // A small refill window leaves room for streaming without discarding
     // the whole working set. Retired slots still wait for the usual fence.
@@ -3141,7 +3143,40 @@ struct Backend::Impl {
   uint64_t previous_vs = 0, previous_ps = 0;
   uint32_t high_draws = 0, compact_sets = 0, max_guest_slot = 0;
   RenderDescriptorSet* compact_set = nullptr;
-  std::array<uint32_t, kTextureDescriptors> compact_index{};
+  // Guest cache entries never own Vulkan heap slots in local mode. CPU-only
+  // IDs live for one recording frame and are resolved into immutable draw sets
+  // before the shared constants are uploaded. Native resolves keep global IDs.
+  static constexpr uint32_t kMaxLocalImages = 2048;
+  bool local_textures = false;
+  std::vector<ImageBinding> local_images;
+  std::unordered_map<RenderTextureView*, uint32_t> local_ids;
+  uint32_t local_misses = 0;
+  std::array<uint32_t, kTextureDescriptors + kMaxLocalImages> compact_index{};
+
+  uint32_t LocalImage(RenderTexture* texture, RenderTextureView* view, uint32_t fallback) {
+    if (!texture || !view) return fallback;
+    auto it = local_ids.find(view);
+    if (it != local_ids.end()) return it->second;
+    if (local_images.size() >= kMaxLocalImages) {
+      ++local_misses;
+      return fallback;
+    }
+    const uint32_t id = kTextureDescriptors + uint32_t(local_images.size());
+    local_images.push_back({texture, RenderTextureLayout::SHADER_READ, view});
+    local_ids.emplace(view, id);
+    return id;
+  }
+
+  const ImageBinding& GuestBinding(uint32_t id) const {
+    return id < kTextureDescriptors ? images[id] : local_images[id - kTextureDescriptors];
+  }
+
+  void ResetGuestBindings() {
+    compact_set = nullptr;
+    local_images.clear();
+    local_ids.clear();
+    local_misses = 0;
+  }
 
   // sc[0..95] has one 2D, volume and cube index per fetch. At most one
   // dimension per fetch is non-null, so 32 images plus 4 reserved slots fit.
@@ -3151,7 +3186,7 @@ struct Backend::Impl {
     constexpr uint32_t limit = 64;
     bool rebuild = !compact_set;
     for (unsigned i = 0; i < 96; ++i) {
-      if (sc[i] >= kTextureDescriptors) return nullptr;
+      if (sc[i] >= kTextureDescriptors + local_images.size()) return nullptr;
       if (sc[i] >= kFirstTextureDescriptor && !compact_index[sc[i]]) rebuild = true;
     }
     if (rebuild) {
@@ -3163,7 +3198,7 @@ struct Backend::Impl {
       for (unsigned i = 0; i < 96; ++i) {
         const auto id = sc[i];
         if (id < kFirstTextureDescriptor || compact_index[id]) continue;
-        if (next >= limit || !images[id].texture) return nullptr;
+        if (next >= limit || !GuestBinding(id).texture) return nullptr;
         source[next] = id;
         compact_index[id] = next++;
       }
@@ -3175,7 +3210,7 @@ struct Backend::Impl {
       if (!set) return nullptr;
       // Fixed layout, no PARTIALLY_BOUND. Initialize even the unused tail.
       for (uint32_t i = 0; i < kTextureDescriptors; ++i) {
-        const auto& b = images[i < next ? source[i] : kNull2D];
+        const auto& b = GuestBinding(i < next ? source[i] : kNull2D);
         set->setTexture(i, b.texture, b.layout, b.view);
       }
       compact_set = set.get();
@@ -3341,7 +3376,9 @@ struct Backend::Impl {
 
   bool Init(RenderDevice* dev) {
     device = dev;
-    guest64 = std::getenv("GTAV_GR52_GUEST64") != nullptr;
+    local_textures = std::getenv("GTAV_GR52_LOCAL_TEXTURES") != nullptr;
+    guest64 = local_textures || std::getenv("GTAV_GR52_GUEST64") != nullptr;
+    if (local_textures) REXLOG_INFO("[gr52] local_textures=true max_local={}", kMaxLocalImages);
     resolve_boundary = std::getenv("GTAV_GR52_RESOLVE_BOUNDARY") != nullptr;
     scene_cache = std::getenv("GTAV_GR52_SCENE_CACHE") != nullptr;
     batch_resolves = std::getenv("GTAV_GR52_BATCH_RESOLVES") != nullptr;
@@ -4209,7 +4246,7 @@ struct Backend::Impl {
     // Leave room for targets and resolves during a streaming burst. Look up existing
     // entries first so pressure never hides a resident texture or caches a failed upload.
     const uint32_t reserve = texture_reserve;
-    if (AvailableDescriptors() <= reserve) {
+    if (!local_textures && AvailableDescriptors() <= reserve) {
       auto it = textures.find(key);
       if (it == textures.end() || it->second.descriptor < kFirstTextureDescriptor) {
         ++scene.deferred;
@@ -4223,6 +4260,10 @@ struct Backend::Impl {
       }
     }
     auto& t = textures[key];
+    auto cached_slot = [&]() -> uint32_t {
+      if (!local_textures) return t.descriptor;
+      return LocalImage(t.texture.get(), t.view.get(), dim == 2 ? kNull3D : kNull2D);
+    };
     t.used_frame = frame;
     tprof.lookups++;
     if (t.failed) {
@@ -4239,12 +4280,12 @@ struct Backend::Impl {
     // same fetch constant. Every frame: textures up to 64 KB (the 128x128 32_FLOAT damage maps)
     // get a full hash, larger ones a sampled hash (and a full one every 30 frames).
     constexpr uint64_t kSmallTexture = 64 << 10;
-    if (t.texture && (t.checked_frame == frame || t.sample_frame == frame)) return t.descriptor;
+    if (t.texture && (t.checked_frame == frame || t.sample_frame == frame)) return cached_slot();
     // Large textures: the sampled check every N frames (iPhone: each check faults ~20 cold pages of
     // guest memory back in, 15-17 ms a frame in the open world).
     if (const uint64_t every = uint64_t(std::max(1, REXCVAR_GET(gtav_native_texture_sample_frames)));
         every > 1 && t.texture && t.bytes > kSmallTexture && t.sample_frame != ~0ull && frame - t.sample_frame < every)
-      return t.descriptor;
+      return cached_slot();
     const bool watching = write_watch::Enabled() && !REXCVAR_GET(gtav_native_exact_cache);
     // Watched copies still get a full check every 64 frames: writes the watch cannot see (the
     // SDK writing guest memory through its raw physical view) were seen about once in 3 million
@@ -4256,7 +4297,7 @@ struct Backend::Impl {
                  (t.watch.ranges[3] && write_watch::Pending(t.watch.ranges[2], t.watch.ranges[3]))
              ? watch_late : watch_missed)++;
       t.checked_frame = frame;
-      return t.descriptor;
+      return cached_slot();
     }
     if (t.texture && t.bytes > kSmallTexture &&
         frame - t.checked_frame < uint64_t(std::max(1, REXCVAR_GET(gtav_native_texture_recheck_frames))) &&
@@ -4265,7 +4306,7 @@ struct Backend::Impl {
       tprof.sampled++;
       if (HashGuestTexture(words, true) == t.sampled_hash) {
         t.sample_frame = frame;
-        return t.descriptor;
+        return cached_slot();
       }
     }
     // Recheck: hash the raw guest bytes and only decode when they changed.
@@ -4302,7 +4343,7 @@ struct Backend::Impl {
     t.sample_frame = frame;
     if (t.texture && raw && raw == t.raw_hash) {
       t.checked_frame = frame;
-      return t.descriptor;
+      return cached_slot();
     }
     ScopedMs timer{t_texture};
     DecodedTexture dec;
@@ -4355,7 +4396,7 @@ struct Backend::Impl {
         }
       }
     }
-    if (t.texture && t.content == content) return t.descriptor;
+    if (t.texture && t.content == content) return cached_slot();
     t.content = content;
     t.all_zero = std::all_of(dec.data.begin(), dec.data.end(), [](uint8_t b) { return b == 0; });
     if (t.all_zero && zero_textures_logged < 40) {
@@ -4417,11 +4458,18 @@ struct Backend::Impl {
         t.failed_frame = frame;
         return dim == 2 ? kNull3D : kNull2D;
       }
-      if (t.descriptor < kFirstTextureDescriptor) t.descriptor = AllocDescriptor();
-      BindTexture(t.descriptor, t.texture.get(), RenderTextureLayout::SHADER_READ, t.view.get());
+      if (!local_textures) {
+        if (t.descriptor < kFirstTextureDescriptor) t.descriptor = AllocDescriptor();
+        BindTexture(t.descriptor, t.texture.get(), RenderTextureLayout::SHADER_READ, t.view.get());
+      }
     }
     auto staging = upload.Allocate(dec.data.size(), 512);
     if (!staging.cpu) {
+      // Do not let a later cache hit bind an image whose upload never ran.
+      if (local_textures) {
+        dead_views.push_back(std::move(t.view));
+        dead_textures.push_back(std::move(t.texture));
+      }
       static uint32_t staging_oom_logged = 0;
       if (staging_oom_logged++ < 8)
         REXLOG_WARN("[native] texture {:08X}: upload staging allocation failed at frame {} - sampled as null",
@@ -4466,7 +4514,7 @@ struct Backend::Impl {
       Transition(list, t.texture.get(), RenderTextureLayout::SHADER_READ);
     }
     stat_textures++;
-    return t.descriptor;
+    return cached_slot();
   }
 
   uint32_t SamplerDescriptor(const uint32_t words[6]) {
@@ -6833,7 +6881,7 @@ struct Backend::Impl {
       draws_this_frame++;
       DrawInstanced(list, draw_count, 1, d.start - snap_first, 0);
     }
-    // Strip frames bypass the full dump. The fetch cache retains global indices
+    // Strip frames bypass the full dump. The fetch cache retains original CPU indices
     // while sc holds the exact indices copied to this draw's shared constants.
     if (strip.active && strip.draws.size() < (4u << 20)) {
       strip.draws += fmt::format("draw={} vs={:016X} ps={:016X} prim={} count={} addr={} ring={} "
@@ -7855,8 +7903,10 @@ struct Backend::Impl {
     if (!resolve_boundary || strip.taken || dumping || guest < 1856 ||
         !std::getenv("GTAV_GR52_STRIP")) return;
     strip.taken = true;
-    const char* group = guest64 ? "gr52_strip64" :
-                        std::getenv("PLUME_GR52_ONE_VIEWPORT") ? "gr52_strip_vp" : "gr52_strip";
+    const bool depth = std::getenv("GTAV_NATIVE_SKIP_DEPTH_RESOLVES") == nullptr;
+    const char* group = local_textures ? (depth ? "gr52_local_depth" : "gr52_local")
+                        : guest64 ? (depth ? "gr52_mrt_depth" : "gr52_strip64")
+                        : std::getenv("PLUME_GR52_ONE_VIEWPORT") ? "gr52_strip_vp" : "gr52_strip";
     strip.dir = LogPath(fmt::format("{}/frame_{}", group, guest));
     std::error_code ec;
     std::filesystem::create_directories(strip.dir, ec);
@@ -7914,7 +7964,8 @@ struct Backend::Impl {
     strip.rgb.resize(start + 2 * w * h * 3);
     for (unsigned side = 0; side < 2; ++side) {
       const auto& im = strip.pair[side];
-      unsigned nz = 0, bad = 0;
+      unsigned nz = 0, bad = 0, channels = 0, finite[4]{};
+      float low[4]{}, high[4]{};
       float peak = 0;
       for (uint32_t y = 0; y < h; ++y) {
         const uint32_t sy = (2 * y + 1) * im.h / (2 * h);
@@ -7934,6 +7985,14 @@ struct Backend::Impl {
           }
           if (n == 1) c[1] = c[2] = c[0];
           if (im.format == RenderFormat::B8G8R8A8_UNORM) std::swap(c[0], c[2]);
+          // HDR, signed values and alpha can vary behind a uniform RGB8 preview.
+          channels = n;
+          for (unsigned k = 0; k < n; ++k) {
+            if (!std::isfinite(c[k])) continue;
+            if (!finite[k] || c[k] < low[k]) low[k] = c[k];
+            if (!finite[k] || c[k] > high[k]) high[k] = c[k];
+            ++finite[k];
+          }
           auto* rgb = strip.rgb.data() + start + 3 * (y * 2 * w + side * w + x);
           if (!n || !std::isfinite(c[0]) || !std::isfinite(c[1]) || !std::isfinite(c[2])) {
             ++bad;
@@ -7949,6 +8008,12 @@ struct Backend::Impl {
       }
       strip.index += fmt::format(" {}={}x{}:fmt{} nz={} bad={} peak={:.5g}", side ? "dst" : "src",
                                  im.w, im.h, uint32_t(im.format), nz, bad, peak);
+      strip.index += side ? " dst_range=" : " src_range=";
+      for (unsigned k = 0; k < channels; ++k) {
+        if (k) strip.index += ",";
+        if (finite[k]) strip.index += fmt::format("{:.8g}..{:.8g}", low[k], high[k]);
+        else strip.index += "invalid";
+      }
     }
     strip.buffer->unmap();
     strip.index += "\n";
@@ -8705,10 +8770,18 @@ RenderTexture* Backend::Execute(const FramePacket& f, RenderCommandList* list, u
   s.lost_pipeline = s.lost_vs = s.lost_ps = 0;
   s.pipeline_wait_ms = 0;
   s.lost_first.clear();
+  if (s.local_textures && (s.strip.active || f.index % 30 == 0)) {
+    const auto stats = fmt::format("guest={} local={} limit_misses={} sets={} uploads={} deferred={} free={}",
+                                   f.index, s.local_images.size(), s.local_misses, s.compact_sets,
+                                   s.stat_textures, s.scene.deferred, s.AvailableDescriptors());
+    REXLOG_INFO("[gr52-local] {}", stats);
+    if (s.strip.active) s.strip.index += stats + "\n";
+  }
   if (s.resolve_boundary && f.index % 30 == 0) {
     uint32_t resident = 0;
     for (const auto& entry : s.textures)
-      if (entry.second.texture && entry.second.descriptor >= kFirstTextureDescriptor) ++resident;
+      if (entry.second.texture && (s.local_textures || entry.second.descriptor >= kFirstTextureDescriptor))
+        ++resident;
     REXLOG_INFO("[gr52-scene] guest={} reserve={} free={} resident={} uploads={} deferred={} "
                 "depth_skipped={} depth_draws={} splits={} grouped={}",
                 f.index, s.texture_reserve, s.AvailableDescriptors(), resident, s.stat_textures,
@@ -8908,7 +8981,7 @@ void Backend::BeginFrame(uint32_t slot) {
   impl_->slot_targets = REXCVAR_GET(gtav_native_slot_targets);  // live; EndFrame swaps the same way
   impl_->upload_bytes_frame = 0;
   impl_->SwapFrameState(impl_->parked[slot]);
-  impl_->compact_set = nullptr;
+  impl_->ResetGuestBindings();
   impl_->bound_writes = 0;
   // With one frame in flight the previous fence has passed. With multiple
   // slots keep the bound flags conservative until a fresh set is allocated.
