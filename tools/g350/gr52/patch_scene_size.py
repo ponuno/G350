@@ -56,5 +56,5 @@ if __name__ == "__main__":
         for name, blob in modules.items():
             out.writestr("scene_size/" + name, blob)
             print(name, hashlib.sha256(blob).hexdigest())
-        for name in ("run_gr52_evicttest.sh", "hdr_scene.spv"):
+        for name in ("run_gr52_evicttest.sh", "hdr_scene.spv", "skip_772.spv"):
             out.write(Path(__file__).with_name(name), name)

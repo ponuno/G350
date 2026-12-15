@@ -366,3 +366,16 @@ host dimensions and generation. Match gen to the first field of new in
 Generation numbers are local to the backend instance. A repeated descriptor
 number alone does not establish texture identity. Check the log for
 undersized attachment warnings. The framebuffer address is the Plume wrapper.
+
+## Detail loss after pair 37
+
+For the 8c9f0ae hdr-final capture, compare the character in pair 37 with
+pair 39. Draw 772 uses the first full-screen RGB write to the same target
+and binds the resolved scene at s2. Its pixel shader occurs once in this
+frame. To isolate its contribution, place skip_772.spv and the updated
+runner beside the existing hdr_scene.spv and run
+`sh run_gr52_evicttest.sh boundary-hdr-early`. This retains hdr-final
+and discards fragments of ps_1A4A7DB0275E9875 across the run. Check pairs
+37, 39, 40 and 61 against hdr-final. Other effects may disappear too.
+Use the same capture directory and stop the process after capture.
+Rebuild skip_772.frag with the same glslang options as hdr_scene.frag.

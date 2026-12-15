@@ -11,7 +11,7 @@ case "$mode" in
   guest64) export GTAV_GR52_GUEST64=1 ;;
   boundary|boundary-depth) export GTAV_GR52_RESOLVE_BOUNDARY=1 ;;
   # Set both flags explicitly so the existing PR 9 binary can run this probe too.
-  boundary-mrt|boundary-mrt-depth|boundary-local|boundary-local-depth|boundary-size|boundary-hdr|boundary-hdr-final)
+  boundary-mrt|boundary-mrt-depth|boundary-local|boundary-local-depth|boundary-size|boundary-hdr|boundary-hdr-final|boundary-hdr-early)
     export GTAV_GR52_RESOLVE_BOUNDARY=1 GTAV_GR52_STRIP=1 GTAV_GR52_GUEST64=1 PLUME_GR52_ONE_VIEWPORT=1
     case "$mode" in boundary-local*|boundary-size|boundary-hdr*) export GTAV_GR52_LOCAL_TEXTURES=1 ;; esac
     ;;
@@ -28,7 +28,7 @@ case "$mode" in
   serial) export GTAV_GR52_SERIAL_DRAW=1 ;;
   snapshot) export GTAV_GR52_SNAPSHOT_SETS=1 ;;
   both) export GTAV_GR52_SERIAL_DRAW=1 GTAV_GR52_SNAPSHOT_SETS=1 ;;
-  *) echo "Usage: $0 [control|guest64|boundary|boundary-mrt|boundary-mrt-depth|boundary-local|boundary-local-depth|boundary-size|boundary-hdr|boundary-hdr-final|boundary-strip|boundary-strip64|boundary-strip-vp|boundary-cache|boundary-depth|boundary-batch|guest64-boundary|single|single-transfer|pitch|transfer|snapshot|serial|both]" >&2; exit 2 ;;
+  *) echo "Usage: $0 [control|guest64|boundary|boundary-mrt|boundary-mrt-depth|boundary-local|boundary-local-depth|boundary-size|boundary-hdr|boundary-hdr-final|boundary-hdr-early|boundary-strip|boundary-strip64|boundary-strip-vp|boundary-cache|boundary-depth|boundary-batch|guest64-boundary|single|single-transfer|pitch|transfer|snapshot|serial|both]" >&2; exit 2 ;;
 esac
 BASE=/storage/roms/gtav
 CAND=$BASE/runtime_candidate27
@@ -69,7 +69,7 @@ check_digest() {
 
 overlay=
 case "$mode" in
-  boundary-size|boundary-hdr|boundary-hdr-final)
+  boundary-size|boundary-hdr|boundary-hdr-final|boundary-hdr-early)
     here=$(CDPATH= cd "$(dirname "$0")" && pwd) || exit 1
     down=ps_C3525981588539C8.spv
     tone=ps_38FB93E8DA3AC4FB.spv
@@ -88,7 +88,13 @@ case "$mode" in
       cp "$here/scene_size/$down" "$here/scene_size/$tone" "$overlay/" || exit 1
     else
       target=$tone
-      [ "$mode" = boundary-hdr-final ] && target=$final
+      case "$mode" in boundary-hdr-final|boundary-hdr-early) target=$final ;; esac
+      if [ "$mode" = boundary-hdr-early ]; then
+        early=ps_1A4A7DB0275E9875.spv
+        [ -s "$SPIRV/$early" ] || { echo "Missing $early" >&2; exit 1; }
+        check_digest 8eaa6a9233e6f62ae7cad91e70c1cbb3701c4380c60c8a2b9fbbd9826ad6aff4 "$here/skip_772.spv"
+        cp "$here/skip_772.spv" "$overlay/$early" || exit 1
+      fi
       cp "$here/hdr_scene.spv" "$overlay/$target" || exit 1
     fi
     link_corpus || exit 1
@@ -103,7 +109,7 @@ mountpoint -q "$USER/B13EBABEBABEBABE" 2>/dev/null || mount --bind "$USER/000000
 export MALI_WAYLAND_AFBC=0 LD_LIBRARY_PATH=$CAND MALLOC_ARENA_MAX=1
 export GTAV_NATIVE_OFFSCREEN_CAPTURE=1
 case "$mode" in
-  boundary-local-depth|boundary-size|boundary-hdr|boundary-hdr-final) export GTAV_GR52_STRIP_SHOT_DIR="$CAND/logs/gr52_local_depth/shots" ;;
+  boundary-local-depth|boundary-size|boundary-hdr|boundary-hdr-final|boundary-hdr-early) export GTAV_GR52_STRIP_SHOT_DIR="$CAND/logs/gr52_local_depth/shots" ;;
   boundary-mrt-depth) export GTAV_GR52_STRIP_SHOT_DIR="$CAND/logs/gr52_mrt_depth/shots" ;;
   boundary-local) export GTAV_GR52_STRIP_SHOT_DIR="$CAND/logs/gr52_local/shots" ;;
   boundary-mrt|boundary-strip64) export GTAV_GR52_STRIP_SHOT_DIR="$CAND/logs/gr52_strip64/shots" ;;
@@ -113,7 +119,7 @@ export GTAV_NATIVE_NO_MSAA=1 GTAV_NO_SHADER_PRELOAD=1
 export VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/mali.json
 export PLUME_NO_PIPELINE_CACHE=1 PLUME_NO_PIPELINE_CACHE_SEED=1
 case "$mode" in
-  boundary-depth|boundary-mrt-depth|boundary-local-depth|boundary-size|boundary-hdr|boundary-hdr-final) unset GTAV_NATIVE_SKIP_DEPTH_RESOLVES ;;
+  boundary-depth|boundary-mrt-depth|boundary-local-depth|boundary-size|boundary-hdr|boundary-hdr-final|boundary-hdr-early) unset GTAV_NATIVE_SKIP_DEPTH_RESOLVES ;;
   *) export GTAV_NATIVE_SKIP_DEPTH_RESOLVES=1 ;;
 esac
 export GTAV_RESOLVE_TRACE=1
