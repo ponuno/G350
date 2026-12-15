@@ -482,3 +482,21 @@ sets in direct-bulk and be zero in direct-fast. compact_ms includes index
 mapping, set allocation and initialization. It is part of draw_ms. Both
 are single-frame values sampled every 30 frames. Compare [gr52-budget]
 averages separately and check the visible scene for rendering changes.
+
+### Bounded rectangle chains
+
+Rebuild gtav_fast with PR 19 Plume files and deploy the updated runner.
+Run `sh run_gr52_evicttest.sh direct-chain` with the same shaders as
+direct-bulk. This experimental mode adds GTAV_GR52_CHAIN. From guest
+frame 1600 it can omit up to four intermediate submissions per segment
+when a single three-vertex rectangle separates eligible color shader
+resolves. The first split remains mandatory outside an active query.
+A new destination, depth, MSAA, multiple subresources, bound heap writes
+since the last split, or a diagnostic capture prevent the new grouping.
+Existing zero-draw grouping and transfer copies remain enabled.
+
+Compare visible gameplay at frames 1790–1850 against direct-bulk.
+The chained field in [gr52-scene] counts omitted submissions due to
+this new rule. Check total time and retire alongside fence and draw.
+Keep the log and stderr if the original Mali draw crash returns.
+Use direct-bulk to disable the experiment without rebuilding.

@@ -3044,11 +3044,18 @@ struct Backend::Impl {
 
   // Opt-in GR52 probe. When targets alone occupy 224 slots, trying to
   // recover 128 slots evicts every guest texture, even one used last frame.
-  bool scene_cache = false, batch_resolves = false;
+  bool scene_cache = false, batch_resolves = false, chain_resolves = false;
   uint32_t texture_reserve = 0;
   struct SceneStats {
     uint32_t deferred = 0, depth_skipped = 0, depth_draws = 0;
     uint32_t splits = 0, grouped = 0, last_draw_count = 0;
+    uint32_t chained = 0, chain_length = 0, writes_at_split = 0;
+    bool last_rect = false, chain_open = false;
+
+    bool CanChain(uint32_t draws, uint32_t writes) const {
+      return splits && chain_open && chain_length < 4 && last_rect &&
+             draws == last_draw_count + 1 && writes == writes_at_split;
+    }
   } scene;
 
   void EvictTextures() {
@@ -3392,6 +3399,7 @@ struct Backend::Impl {
     if (local_textures) REXLOG_INFO("[gr52] local_textures=true max_local={}", kMaxLocalImages);
     resolve_boundary = std::getenv("GTAV_GR52_RESOLVE_BOUNDARY") != nullptr;
     scene_cache = std::getenv("GTAV_GR52_SCENE_CACHE") != nullptr;
+    chain_resolves = std::getenv("GTAV_GR52_CHAIN") != nullptr;
     batch_resolves = std::getenv("GTAV_GR52_BATCH_RESOLVES") != nullptr;
     texture_reserve = scene_cache ? 8u : (std::getenv("GTAV_GR52_RESERVE_TARGETS") ? 32u : 0u);
     if (guest64 || resolve_boundary)
@@ -6925,6 +6933,7 @@ struct Backend::Impl {
       }
       strip.draws += "\n";
     }
+    scene.last_rect = d.primitive == 8 && d.count == 3;
     previous_vs = d.vs_hash;
     previous_ps = d.ps_hash;
     // GTAV_FLUSH_EVERY_DRAW=1: end+submit+wait after every draw and log it, so the last logged draw
@@ -8305,10 +8314,21 @@ struct Backend::Impl {
                      (unsigned long long)previous_ps, high_draws, max_guest_slot, compact_sets, active_query);
         std::fflush(stderr);
       }
-      // Always isolate the first shader resolve, then optionally group only
-      // consecutive resolves without an intervening guest draw.
-      if (boundary && batch_resolves && scene.splits && scene.last_draw_count == draws_this_frame &&
-          active_query < 0) {
+      // Preserve direct-bulk's zero-draw grouping. In the opt-in world
+      // probe, also allow up to four single-rectangle transitions between
+      // established color resolves. Never skip a barrier or a resolve.
+      const bool eligible = chain_resolves && boundary && batch_resolves && f.index >= 1600 &&
+          active_query < 0 && !young && !depth_resolve && !src->msaa && !subresources &&
+          !strip.active && !dumping;
+      const bool chain = eligible && scene.CanChain(draws_this_frame, bound_writes);
+      if (!eligible) scene.chain_open = false;
+      if (chain) {
+        ++scene.chained;
+        ++scene.chain_length;
+        scene.last_draw_count = draws_this_frame;
+        rtrace("prefix-chained");
+      } else if (boundary && batch_resolves && scene.splits && scene.last_draw_count == draws_this_frame &&
+                 active_query < 0) {
         ++scene.grouped;
         rtrace("prefix-grouped");
       } else if (flush_list && (resolve_boundary ? boundary : young) && active_query < 0) {
@@ -8318,6 +8338,9 @@ struct Backend::Impl {
         InvalidateDrawState();
         if (strip.pending) ReadStripPair();
         ++scene.splits;
+        scene.chain_length = 0;
+        scene.writes_at_split = bound_writes;
+        scene.chain_open = eligible;
         scene.last_draw_count = draws_this_frame;
         rtrace("prefix-restarted");
       } else if (boundary) {
@@ -8810,9 +8833,10 @@ RenderTexture* Backend::Execute(const FramePacket& f, RenderCommandList* list, u
       if (entry.second.texture && (s.local_textures || entry.second.descriptor >= kFirstTextureDescriptor))
         ++resident;
     REXLOG_INFO("[gr52-scene] guest={} reserve={} free={} resident={} uploads={} deferred={} "
-                "depth_skipped={} depth_draws={} splits={} grouped={}",
+                "depth_skipped={} depth_draws={} splits={} grouped={} chained={}",
                 f.index, s.texture_reserve, s.AvailableDescriptors(), resident, s.stat_textures,
-                s.scene.deferred, s.scene.depth_skipped, s.scene.depth_draws, s.scene.splits, s.scene.grouped);
+                s.scene.deferred, s.scene.depth_skipped, s.scene.depth_draws, s.scene.splits, s.scene.grouped,
+                s.scene.chained);
   }
   if (f.index % 150 == 0) {
     uint64_t rss_kb = 0, avail_mb = 0, heap_live_mb = 0, heap_arena_mb = 0;
