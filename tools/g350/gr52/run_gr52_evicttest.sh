@@ -3,6 +3,10 @@
 # Trace resolves with eviction enabled and 32 slots reserved for render surfaces.
 # Choose one experiment per process. Presence flags must be unset, even "0" enables them.
 mode=${1:-control}
+direct=
+case "$mode" in
+  direct|direct-fast) direct=$mode; mode=boundary-hdr-detail ;;
+esac
 unset GTAV_GR52_LOCAL_TEXTURES GTAV_GR52_STRIP_SHOT_DIR PLUME_GR52_ONE_VIEWPORT GTAV_GR52_STRIP GTAV_GR52_SCENE_CACHE GTAV_GR52_BATCH_RESOLVES
 unset GTAV_GR52_SERIAL_DRAW GTAV_GR52_SNAPSHOT_SETS GTAV_GR52_SPLIT_PITCH GTAV_GR52_TRANSFER GTAV_GR52_SINGLE_RESOLVE
 unset GTAV_GR52_GUEST64 GTAV_GR52_RESOLVE_BOUNDARY GTAV_FLUSH_NEW_FB GTAV_FLUSH_EVERY_DRAW GTAV_FLUSH_EVERY_RESOLVE
@@ -28,7 +32,7 @@ case "$mode" in
   serial) export GTAV_GR52_SERIAL_DRAW=1 ;;
   snapshot) export GTAV_GR52_SNAPSHOT_SETS=1 ;;
   both) export GTAV_GR52_SERIAL_DRAW=1 GTAV_GR52_SNAPSHOT_SETS=1 ;;
-  *) echo "Usage: $0 [control|guest64|boundary|boundary-mrt|boundary-mrt-depth|boundary-local|boundary-local-depth|boundary-size|boundary-hdr|boundary-hdr-final|boundary-hdr-early|boundary-hdr-detail|boundary-strip|boundary-strip64|boundary-strip-vp|boundary-cache|boundary-depth|boundary-batch|guest64-boundary|single|single-transfer|pitch|transfer|snapshot|serial|both]" >&2; exit 2 ;;
+  *) echo "Usage: $0 [direct|direct-fast|control|guest64|boundary|boundary-mrt|boundary-mrt-depth|boundary-local|boundary-local-depth|boundary-size|boundary-hdr|boundary-hdr-final|boundary-hdr-early|boundary-hdr-detail|boundary-strip|boundary-strip64|boundary-strip-vp|boundary-cache|boundary-depth|boundary-batch|guest64-boundary|single|single-transfer|pitch|transfer|snapshot|serial|both]" >&2; exit 2 ;;
 esac
 BASE=/storage/roms/gtav
 CAND=$BASE/runtime_candidate27
@@ -131,13 +135,30 @@ esac
 export GTAV_RESOLVE_TRACE=1
 unset GTAV_NATIVE_NO_EVICT
 export GTAV_GR52_RESERVE_TARGETS=1
+shot=0
+if [ -n "$direct" ]; then
+  unset GTAV_NATIVE_OFFSCREEN_CAPTURE GTAV_GR52_STRIP GTAV_GR52_STRIP_SHOT_DIR
+  unset GTAV_RESOLVE_TRACE GTAV_SHADER_TRACE GTAV_NATIVE_SHOT_DIR GTAV_TRACE_DRAWS
+  export GTAV_GR52_TIMING=1
+  if [ "$direct" = direct-fast ]; then
+    export GTAV_GR52_BATCH_RESOLVES=1 GTAV_GR52_TRANSFER=1
+  fi
+  export SWAYSOCK=${SWAYSOCK:-$XDG_RUNTIME_DIR/sway-ipc.0.sock}
+  if [ ! -S "$SWAYSOCK" ]; then
+    for sock in "$XDG_RUNTIME_DIR"/sway-ipc.*.sock; do
+      if [ -S "$sock" ]; then SWAYSOCK=$sock; break; fi
+    done
+  fi
+  swaymsg -t get_version >/dev/null || exit 1
+  mode=$direct
+  shot=1
+fi
 cd "$CAND" || exit 1
 RUN=$BASE/logs/gr52_guard_${mode}_$(date +%Y%m%d_%H%M%S)_$$
 F=$RUN.log
 E=$RUN.err
 echo "mode=$mode spirv=$SPIRV log=$F stderr=$E"
 mkdir -p "$CAND/logs" || exit 1
-shot=0
 if [ -n "${GTAV_GR52_STRIP:-}" ]; then shot=1; fi  # backend captures the matching frame
 setsid ./gtav_fast_candidate --game_data_root=$BASE/data/game --update_data_root=$BASE/data/update \
   --user_data_root=$USER --gpu_plugin=xenos --headless=true --gtav_native=on \
@@ -153,6 +174,35 @@ setsid ./gtav_fast_candidate --game_data_root=$BASE/data/game --update_data_root
   --log_level=info --log_file=$F > $E 2>&1 &
 P=$!
 echo "pid=$P"
+if [ -n "$direct" ]; then
+  # Only manage this launch. Never change ES's fullscreen state.
+  restore_game() {
+    if swaymsg -rt get_workspaces | tr -d '[:space:]' | sed 's/},{/}\\n{/g' |
+        grep -F '"name":"gr52-game"' | grep -q '"focused":true'; then
+      swaymsg workspace number 1 >/dev/null || :
+    fi
+    if ! kill -0 "$P" 2>/dev/null; then
+      rm -f "$overlay"/*
+      rmdir "$overlay"
+    fi
+  }
+  trap restore_game EXIT
+  trap 'kill -TERM "$P" 2>/dev/null || :; wait "$P" || :; exit 130' INT TERM HUP
+  match="[pid=$P app_id=\"^gtav_fast_candidate$\" title=\"^GTA V$\"]"
+  n=0
+  while kill -0 "$P" 2>/dev/null; do
+    if swaymsg "$match move container to workspace gr52-game" >/dev/null 2>&1; then
+      swaymsg workspace gr52-game && swaymsg "$match focus, fullscreen enable" ||
+        echo "Check Sway focus for PID $P" >&2
+      break
+    fi
+    n=$((n+1))
+    if [ "$n" -ge 90 ]; then echo "Window not found for PID $P; inspect swaymsg -t get_tree" >&2; break; fi
+    sleep 1
+  done
+  wait "$P"
+  exit $?
+fi
 i=0
 while [ $i -lt 1800 ]; do
   sleep 20; i=$((i+20))
