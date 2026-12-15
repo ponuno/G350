@@ -2069,6 +2069,33 @@ namespace plume {
         setDescriptor(descriptorIndex, &bufferInfo, nullptr, bufferView, nullptr);
     }
 
+    bool VulkanDescriptorSet::trySetTextureArray(const TextureBinding *entries, uint32_t count) {
+        // GR52 compact sets use one fixed array. Never span bindings or update a partial tail.
+        if (!entries || count != 256 || setLayout->setBindings.size() != 1) return false;
+        const auto &binding = setLayout->setBindings.front();
+        if (binding.descriptorType != VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE || binding.descriptorCount != count)
+            return false;
+
+        VkDescriptorImageInfo infos[256];
+        for (uint32_t i = 0; i < count; ++i) {
+            const auto &entry = entries[i];
+            if (!entry.texture) return false;
+            infos[i].sampler = VK_NULL_HANDLE;
+            infos[i].imageLayout = toImageLayout(entry.layout);
+            infos[i].imageView = entry.view ? static_cast<const VulkanTextureView *>(entry.view)->vk
+                                           : static_cast<const VulkanTexture *>(entry.texture)->imageView;
+        }
+        VkWriteDescriptorSet write = {};
+        write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        write.dstSet = vk;
+        write.dstBinding = binding.binding;
+        write.descriptorCount = count;
+        write.descriptorType = binding.descriptorType;
+        write.pImageInfo = infos;
+        vkUpdateDescriptorSets(device->vk, 1, &write, 0, nullptr);
+        return true;
+    }
+
     void VulkanDescriptorSet::setTexture(uint32_t descriptorIndex, const RenderTexture *texture, const RenderTextureLayout textureLayout, const RenderTextureView *textureView) {
         if (texture == nullptr) {
             return;
