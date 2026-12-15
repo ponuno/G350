@@ -10,6 +10,8 @@ case "$mode" in
   control) ;;
   guest64) export GTAV_GR52_GUEST64=1 ;;
   boundary|boundary-depth) export GTAV_GR52_RESOLVE_BOUNDARY=1 ;;
+  # Set both flags explicitly so the existing PR 9 binary can run this probe too.
+  boundary-mrt) export GTAV_GR52_RESOLVE_BOUNDARY=1 GTAV_GR52_STRIP=1 GTAV_GR52_GUEST64=1 PLUME_GR52_ONE_VIEWPORT=1 ;;
   boundary-strip64) export GTAV_GR52_RESOLVE_BOUNDARY=1 GTAV_GR52_STRIP=1 GTAV_GR52_GUEST64=1 ;;
   boundary-strip-vp) export GTAV_GR52_RESOLVE_BOUNDARY=1 GTAV_GR52_STRIP=1 PLUME_GR52_ONE_VIEWPORT=1 ;;
   boundary-strip) export GTAV_GR52_RESOLVE_BOUNDARY=1 GTAV_GR52_STRIP=1 ;;
@@ -23,7 +25,7 @@ case "$mode" in
   serial) export GTAV_GR52_SERIAL_DRAW=1 ;;
   snapshot) export GTAV_GR52_SNAPSHOT_SETS=1 ;;
   both) export GTAV_GR52_SERIAL_DRAW=1 GTAV_GR52_SNAPSHOT_SETS=1 ;;
-  *) echo "Usage: $0 [control|guest64|boundary|boundary-strip|boundary-strip64|boundary-strip-vp|boundary-cache|boundary-depth|boundary-batch|guest64-boundary|single|single-transfer|pitch|transfer|snapshot|serial|both]" >&2; exit 2 ;;
+  *) echo "Usage: $0 [control|guest64|boundary|boundary-mrt|boundary-strip|boundary-strip64|boundary-strip-vp|boundary-cache|boundary-depth|boundary-batch|guest64-boundary|single|single-transfer|pitch|transfer|snapshot|serial|both]" >&2; exit 2 ;;
 esac
 BASE=/storage/roms/gtav
 CAND=$BASE/runtime_candidate27
@@ -49,7 +51,7 @@ mountpoint -q "$USER/B13EBABEBABEBABE" 2>/dev/null || mount --bind "$USER/000000
 export MALI_WAYLAND_AFBC=0 LD_LIBRARY_PATH=$CAND MALLOC_ARENA_MAX=1
 export GTAV_NATIVE_OFFSCREEN_CAPTURE=1
 case "$mode" in
-  boundary-strip64) export GTAV_GR52_STRIP_SHOT_DIR="$CAND/logs/gr52_strip64/shots" ;;
+  boundary-mrt|boundary-strip64) export GTAV_GR52_STRIP_SHOT_DIR="$CAND/logs/gr52_strip64/shots" ;;
   boundary-strip-vp) export GTAV_GR52_STRIP_SHOT_DIR="$CAND/logs/gr52_strip_vp/shots" ;;
 esac
 export GTAV_NATIVE_NO_MSAA=1 GTAV_NO_SHADER_PRELOAD=1

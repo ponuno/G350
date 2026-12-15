@@ -438,6 +438,8 @@ namespace plume {
         VkPhysicalDevice physicalDevice = VK_NULL_HANDLE;
         VkPhysicalDeviceProperties physicalDeviceProperties = {};
         bool occlusionQueryPrecise = false;
+        // Enabled logical-device limit, also used by dynamic viewport/scissor commands.
+        uint32_t viewportLimit = 1;
         VmaAllocator allocator = VK_NULL_HANDLE;
         uint32_t queueFamilyIndices[3] = {};
         std::vector<VulkanQueueFamily> queueFamilies;

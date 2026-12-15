@@ -6,7 +6,44 @@ guest frame 1402. Frame 1403 completed 13 shader draws before the crash.
 The backend counter increments at entry to Execute, whereas rtrace uses the
 guest frame index. In this run backend 1404 corresponds to guest 1403.
 
-## Follow the sampled surfaces after PR 8
+## Combined GR52 test after PR 9
+
+On GR52, multiViewport is disabled and maxViewports is 1. In the 1856
+capture the one-viewport run showed geometry on all four G-buffer targets
+(pairs 06–13). Pair 37 was a uniform color. Draw 733 configured slots
+225, 224, 226 and 227 for fetches 7–10, beyond the original 64-entry
+guest arrays. Configured fetches alone do not prove shader accesses.
+The remapping-only capture had black G-buffer previews.
+
+For a quick test keep the PR 9 binary and original spirv_bda. Deploy only
+the updated runner and use `sh run_gr52_evicttest.sh boundary-mrt`. This
+forces a single viewport, remaps high guest indices, keeps the boundary
+waits and takes the strip and shot in one frame. It reuses the strip64
+output path. Archive the previous run first. Check for one=1 in [gr52-vp]
+and guest64=true resolve_boundary=true at startup. Save the whole
+runtime_candidate27/logs/gr52_strip64 directory as a fresh ZIP along with
+the [gr52-vp] line. Check for geometry in 06–13, then compare 28, 37,
+39–41, 59 and the live front buffer. The previews can clip HDR values.
+
+For subsequent builds refresh **both** vendored Plume files. The new
+device limit applies automatically to every mode, even without the flag.
+An updated boundary-strip64 therefore also uses one viewport on GR52.
+
+```sh
+cp patches/plume/plume_vulkan.h patches/plume/plume_vulkan.cpp thirdparty/plume/
+cmake --build build-g350 --target gtav_fast -j 12
+```
+
+Compare PR 9 or later ZIPs with Python 3, one frame per archive.
+
+```sh
+python3 tools/g350/gr52/inspect_strip.py gr52_strip_vp.zip gr52_mrt.zip
+```
+
+Distinct RGB counts refer to the displayed 160x90 previews. The last
+shader is a timeline marker and may have targeted another surface.
+
+## Historical PR 9 comparison on the original binary
 
 The 1856 capture on GR52 had 62 pairs. Pairs 06–13 showed zero sampled
 RGB in the four G-buffer targets. Pairs 39 and 40 showed a horizon-like
@@ -15,9 +52,7 @@ uniform rectangle into that target. The last source preview (61) matched
 37 byte-for-byte, and the renderer selected the live front buffer. These
 are downsampled previews. Adjacent pairs can be unrelated passes.
 
-Refresh patches/plume/plume_vulkan.cpp in thirdparty/plume as below, then
-rebuild and deploy the binary and runner. Keep the 64-slot external corpus.
-Test one change per launch.
+These were the independent tests before the device limit became automatic.
 
 1. `sh run_gr52_evicttest.sh boundary-strip64` combines the working boundary
    with guest64. The previous guest64-only run failed before capture.
@@ -48,7 +83,7 @@ Use one boundary-strip run with the original spirv_bda. In WSL, from
 the repository root, update the vendored Plume source before building.
 
 ```sh
-cp patches/plume/plume_vulkan.cpp thirdparty/plume/plume_vulkan.cpp
+cp patches/plume/plume_vulkan.h patches/plume/plume_vulkan.cpp thirdparty/plume/
 cmake --build build-g350 --target gtav_fast -j 12
 ```
 
