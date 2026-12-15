@@ -6,6 +6,53 @@ guest frame 1402. Frame 1403 completed 13 shader draws before the crash.
 The backend counter increments at entry to Execute, whereas rtrace uses the
 guest frame index. In this run backend 1404 corresponds to guest 1403.
 
+## Half-scale scene composition on 6e3fe00
+
+The local-depth frame 1856 has a lit 640x360 scene at pair 40 (06AA0000).
+Draw 862 produces a uniform downsample at pair 41. Draw 880 produces
+zero RGBA before resolve at pair 59. Draw 881 precedes the HUD. All three
+bind the pair 40 texture at s5. The board BDA shaders use a 1024x1024
+placeholder for image size, including the integer fetch coordinates
+and clamp bounds. This can cause out-of-range fetches. Constant UVs or
+other inputs could still explain the black frame.
+
+Keep the PR 11 binary and board corpus. From the repo root, use the ZIP
+captured from the board. The WSL shader corpus has a different ABI.
+
+```sh
+python3 tools/g350/gr52/patch_scene_size.py gr52_shader_samples_board.zip gr52_scene.zip
+```
+
+Extract the generated ZIP into a separate directory on GR52. Keep
+scene_size/ and hdr_scene.spv beside the runner. Run one mode per process
+from this directory. All three inherit boundary-local-depth at 0.5 scale.
+Back up runtime_candidate27/logs/gr52_local_depth/ between runs. Wait for
+a fresh frame 1856 and both strip success flags before collecting files.
+The runner remains offscreen. Its monitor can exit before the game.
+Each live run needs its temporary shader links under /tmp until game exit.
+If the monitor misses exit, those files may remain until reboot.
+
+1. `sh run_gr52_evicttest.sh boundary-size` corrects five size expressions
+   in C352 and one in 38FB for s5 only. Check RGB variation in the pair
+   41 destination, both sides of 59, and the final shot.
+2. If 59 stays black, `sh run_gr52_evicttest.sh boundary-hdr` replaces
+   only 38FB with a direct pixel-coordinate read of s5.
+3. If the scene still disappears, `sh run_gr52_evicttest.sh boundary-hdr-final`
+   replaces only 040C at the last full-screen pass. Both probes use fixed
+   exposure and approximate gamma. Magenta indicates an invalid compact
+   slot. The replacements apply by shader hash across frames.
+
+The ZIP builder checks the input hashes before using audited SPIR-V IDs.
+Keep generated game modules local. To reproduce the diagnostic module
+from this directory with glslangValidator and SPIRV-Tools, run
+
+```sh
+glslangValidator -V --target-env vulkan1.1 -Os -o hdr_scene.spv hdr_scene.frag
+spirv-val --target-env vulkan1.1 hdr_scene.spv
+```
+
+Update the runner digest if the local compiler produces different bytes.
+
 ## Local guest textures after 040e511
 
 The combined frame 1856 capture preserved recognizable geometry on all
