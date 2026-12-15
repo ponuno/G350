@@ -6265,8 +6265,21 @@ struct Backend::Impl {
                                                       : d.index_size;
         const uint32_t unit = d.index32 ? 4 : 2;
         if (ib && ib_bytes >= unit) {
-          for (uint32_t k = 0; k + unit <= ib_bytes; k += unit) {
-            const uint32_t v = unit == 4 ? be32(ib + k) : uint32_t(ib[k] << 8 | ib[k + 1]);
+          // A guest index buffer holds the indices of many draws; this draw reads only
+          // [start, start + count) (first_index/count passed to drawIndexedInstanced below).
+          // Scanning the whole buffer made this O(index buffer size) for every indexed draw.
+          // GTAV_GR52_INDEX_SCAN_FULL=1 restores the old full-buffer scan for A/B runs.
+          static const bool scan_full = std::getenv("GTAV_GR52_INDEX_SCAN_FULL") != nullptr;
+          uint32_t first = 0, entries = ib_bytes / unit;
+          // (A draw whose range does not fit keeps the full scan, exactly as before.)
+          if (!scan_full && !d.inline_index_size && !d.snap_index_size &&
+              uint64_t(d.start) + d.count <= entries) {
+            first = d.start;
+            entries = d.count;
+          }
+          const uint8_t* indices = ib + size_t(first) * unit;
+          for (uint32_t k = 0; k < entries; k++) {
+            const uint32_t v = unit == 4 ? be32(indices + 4 * k) : uint32_t(indices[2 * k] << 8 | indices[2 * k + 1]);
             if (v > fetch_max_v) fetch_max_v = v;
           }
           fetch_max_v = uint32_t(int64_t(fetch_max_v) + d.base_vertex - int64_t(snap_base));
