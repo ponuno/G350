@@ -395,3 +395,19 @@ if the binding or alignment changes. The stock postprocessing remains bypassed.
 glslangValidator -V --target-env vulkan1.1 -Os -DGR52_DETAIL -o hdr_detail.spv hdr_scene.frag
 spirv-val --target-env vulkan1.1 hdr_detail.spv
 ```
+
+## Arch-R display check over SSH
+
+With the game stopped, run `sh show_gr52_frame.sh` from the directory
+containing the script. It opens the saved local-depth shot at frame 1856
+on a temporary Sway workspace for 20 seconds. An optional first argument
+selects a different PPM and a second sets the timeout in seconds (1–300).
+Use the same account as the compositor. GR52_RUNTIME_DIR, GR52_DISPLAY
+and GR52_SWAYSOCK override the Arch-R session defaults. The script needs
+swaymsg and one of swayimg, mpv with wlshm, or ffplay with Wayland SDL.
+An installed viewer may lack PPM support. Keep the terminal output if
+the picture fails to appear. No game settings are changed.
+
+This checks the display session independently of Vulkan. The HDR runner
+still suppresses swapchain presentation with GTAV_NATIVE_OFFSCREEN_CAPTURE.
+A successful still image does not establish live presentation.
