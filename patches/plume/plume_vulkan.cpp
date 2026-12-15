@@ -1489,6 +1489,13 @@ namespace plume {
 
     // VulkanGraphicsPipeline
 
+    // GR52 guest passes use identical viewports and scissors for all MRTs.
+    // Test a single rasterization viewport without changing attachment count.
+    static bool gr52OneViewport() {
+        static const bool enabled = std::getenv("PLUME_GR52_ONE_VIEWPORT") != nullptr;
+        return enabled;
+    }
+
     VulkanGraphicsPipeline::VulkanGraphicsPipeline(VulkanDevice *device, const RenderGraphicsPipelineDesc &desc) : VulkanPipeline(device, Type::Graphics) {
         assert(desc.pipelineLayout != nullptr);
 
@@ -1579,8 +1586,8 @@ namespace plume {
 
         VkPipelineViewportStateCreateInfo viewportState = {};
         viewportState.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
-        viewportState.viewportCount = renderTargetCount;
-        viewportState.scissorCount = renderTargetCount;
+        viewportState.viewportCount = gr52OneViewport() ? 1u : renderTargetCount;
+        viewportState.scissorCount = viewportState.viewportCount;
 
         VkPipelineRasterizationStateCreateInfo rasterization = {};
         rasterization.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
@@ -3283,6 +3290,7 @@ namespace plume {
     }
 
     void VulkanCommandList::setViewports(const RenderViewport *viewports, uint32_t count) {
+        if (gr52OneViewport() && count > 1) count = 1;
         if (count > 1) {
             thread_local std::vector<VkViewport> viewportVector;
             viewportVector.clear();
@@ -3303,6 +3311,7 @@ namespace plume {
     }
 
     void VulkanCommandList::setScissors(const RenderRect *scissorRects, uint32_t count) {
+        if (gr52OneViewport() && count > 1) count = 1;
         if (count > 1) {
             thread_local std::vector<VkRect2D> scissorVector;
             scissorVector.clear();
@@ -4483,6 +4492,12 @@ namespace plume {
             fprintf(stderr, "[plume] minimal device features enabled\n");
         }
 
+        if (std::getenv("GTAV_GR52_STRIP")) {
+            fprintf(stderr, "[gr52-vp] multiViewport=%u maxViewports=%u one=%d dynamicSampledIndex=%u maxPerStageResources=%u\n",
+                    createInfo.pEnabledFeatures->multiViewport, physicalDeviceProperties.limits.maxViewports,
+                    int(gr52OneViewport()), createInfo.pEnabledFeatures->shaderSampledImageArrayDynamicIndexing,
+                    physicalDeviceProperties.limits.maxPerStageResources);
+        }
         VkResult res = vkCreateDevice(physicalDevice, &createInfo, nullptr, &vk);
         fprintf(stderr, "[plume] vkCreateDevice: %u extensions, chain %s -> 0x%X\n",
                 createInfo.enabledExtensionCount, createDeviceChain ? "yes" : "no", res);

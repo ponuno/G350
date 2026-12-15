@@ -1792,6 +1792,10 @@ class Renderer {
   // GTAV_NATIVE_SHOT_DIR (+ GTAV_SHOT_SECS, default 10): periodic PPM captures of the native
   // front buffer, comparable with the emulated renderer's GTAV_SHOT_DIR captures.
   std::string ShotDir() {
+    if (std::getenv("GTAV_GR52_STRIP")) {
+      const char* out = std::getenv("GTAV_GR52_STRIP_SHOT_DIR");
+      if (out && *out) return out;
+    }
     const char* dir = std::getenv("GTAV_NATIVE_SHOT_DIR");
     return dir && *dir ? dir : LogPath("shots");
   }
