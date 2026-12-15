@@ -70,6 +70,7 @@ class Backend {
     uint32_t draws, skipped, pipelines_created, textures;
     uint32_t rewritten;  // draws whose guest data changed since the D3D call, drawn without a copy
     double shader_ms, pipeline_ms, texture_ms, resolve_ms;  // time in cache misses / resolves
+    double draw_ms;  // inclusive guest Draw wall time when GR52 timing is enabled
   };
   FrameStats LastStats() const;
 

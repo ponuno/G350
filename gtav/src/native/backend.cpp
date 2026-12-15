@@ -2689,7 +2689,7 @@ struct Backend::Impl {
     return done;
   }
   std::string lost_first;
-  double t_shader = 0, t_pipeline = 0, t_texture = 0, t_resolve = 0;
+  double t_shader = 0, t_pipeline = 0, t_texture = 0, t_resolve = 0, t_draw = 0;
 
   // Current framebuffer binding.
   const RenderFramebuffer* bound_fb = nullptr;
@@ -8585,7 +8585,7 @@ RenderTexture* Backend::Execute(const FramePacket& f, RenderCommandList* list, u
   s.stat_draws = s.stat_skipped = s.stat_pipelines_created = s.stat_textures = s.stat_rewritten = 0;
   s.notes.clear();
   s.take_notes = REXCVAR_GET(gtav_native_flicker_catch);
-  s.t_shader = s.t_pipeline = s.t_texture = s.t_resolve = 0;
+  s.t_shader = s.t_pipeline = s.t_texture = s.t_resolve = s.t_draw = 0;
   s.tile_split = 0;
   s.fetch_candidates = 0;
   s.tile_resolves.clear();
@@ -8659,10 +8659,16 @@ RenderTexture* Backend::Execute(const FramePacket& f, RenderCommandList* list, u
     if (seq_draws) seq += fmt::format("  {} draws\n", seq_draws);
     seq_draws = 0;
   };
+  static const bool profile_draw = std::getenv("GTAV_GR52_TIMING") != nullptr;
   for (const auto& c : f.commands) {
     switch (c.kind) {
       case CommandKind::kDraw:
-        s.Draw(list, f, f.draws[c.index]);
+        if (profile_draw) {
+          ScopedMs timer{s.t_draw};
+          s.Draw(list, f, f.draws[c.index]);
+        } else {
+          s.Draw(list, f, f.draws[c.index]);
+        }
         s.pass_draws++;
         DrawsRecorded(c.index + 1);
         if (s.seqdiag) {
@@ -8998,7 +9004,7 @@ const std::vector<Backend::DrawNote>& Backend::LastNotes() const { return impl_-
 
 Backend::FrameStats Backend::LastStats() const {
   return {impl_->stat_draws, impl_->stat_skipped, impl_->stat_pipelines_created, impl_->stat_textures,
-          impl_->stat_rewritten, impl_->t_shader, impl_->t_pipeline, impl_->t_texture, impl_->t_resolve};
+          impl_->stat_rewritten, impl_->t_shader, impl_->t_pipeline, impl_->t_texture, impl_->t_resolve, impl_->t_draw};
 }
 
 void Backend::FrameComplete(uint32_t slot) {
