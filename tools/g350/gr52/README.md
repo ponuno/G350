@@ -515,3 +515,17 @@ frames), pooled (retained capacity), sets and compact_ms. Compare total,
 draw, retire, fence and available RAM with direct-chain. Check for stale
 textures, especially across scene changes. Switch back to direct-chain
 to disable reuse. Keep startup failures separate from world measurements.
+
+### Small R16F resolve series
+
+Rebuild gtav_fast and deploy the runner. Run
+`sh run_gr52_evicttest.sh direct-series` with the direct-pool shaders.
+GTAV_GR52_SERIES allows up to four joins within 64 guest draws of a
+split for repeated 128 or 256 square R16G16_SNORM to R16_FLOAT conversions
+from the same source generation. This targets pairs 14–27 of the archived
+frame 1856. The existing chain eligibility checks still apply.
+
+Compare [gr52-scene] series, chained and splits with direct-pool, plus
+total, fence, retire and draw on visible frames. Check shadows and lighting.
+The series counter counts joins, not the number of source textures.
+Switch back to direct-pool if the Mali fault returns or visuals regress.

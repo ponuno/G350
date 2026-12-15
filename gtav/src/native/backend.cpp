@@ -3044,6 +3044,7 @@ struct Backend::Impl {
 
   // Opt-in GR52 probe. When targets alone occupy 224 slots, trying to
   // recover 128 slots evicts every guest texture, even one used last frame.
+  bool series_resolves = false;
   bool scene_cache = false, batch_resolves = false, chain_resolves = false;
   uint32_t texture_reserve = 0;
   struct SceneStats {
@@ -3051,6 +3052,8 @@ struct Backend::Impl {
     uint32_t splits = 0, grouped = 0, last_draw_count = 0;
     uint32_t chained = 0, chain_length = 0, writes_at_split = 0;
     bool last_rect = false, chain_open = false;
+    uint64_t series_source = 0;
+    uint32_t series_size = 0, split_draws = 0, series_joins = 0;
 
     bool CanChain(uint32_t draws, uint32_t writes) const {
       return splits && chain_open && chain_length < 4 && last_rect &&
@@ -3429,6 +3432,7 @@ struct Backend::Impl {
     if (local_textures) REXLOG_INFO("[gr52] local_textures=true max_local={}", kMaxLocalImages);
     resolve_boundary = std::getenv("GTAV_GR52_RESOLVE_BOUNDARY") != nullptr;
     scene_cache = std::getenv("GTAV_GR52_SCENE_CACHE") != nullptr;
+    series_resolves = std::getenv("GTAV_GR52_SERIES") != nullptr;
     chain_resolves = std::getenv("GTAV_GR52_CHAIN") != nullptr;
     batch_resolves = std::getenv("GTAV_GR52_BATCH_RESOLVES") != nullptr;
     texture_reserve = scene_cache ? 8u : (std::getenv("GTAV_GR52_RESERVE_TARGETS") ? 32u : 0u);
@@ -8350,13 +8354,25 @@ struct Backend::Impl {
       const bool eligible = chain_resolves && boundary && batch_resolves && f.index >= 1600 &&
           active_query < 0 && !young && !depth_resolve && !src->msaa && !subresources &&
           !strip.active && !dumping;
-      const bool chain = eligible && scene.CanChain(draws_this_frame, bound_writes);
+      // Pairs 14-27 on GR52 repeatedly convert the same target to small
+      // R16F maps. Only a real split can start a series. A generation change
+      // terminates it even if the descriptor slot has been recycled.
+      const bool small = eligible && series_resolves && src->format == RenderFormat::R16G16_SNORM &&
+                         dst_format == RenderFormat::R16_FLOAT && dw == dh && (dw == 128 || dw == 256);
+      const bool same = small && scene.series_source && scene.series_source == src->generation &&
+                        scene.series_size == dw;
+      if (!same) scene.series_source = 0;
+      const bool join = same && scene.chain_length < 4 && bound_writes == scene.writes_at_split &&
+                        draws_this_frame > scene.last_draw_count && draws_this_frame - scene.split_draws <= 64;
+      const bool chain = eligible && scene.CanChain(draws_this_frame, bound_writes) &&
+                         (!series_resolves || draws_this_frame - scene.split_draws <= 64);
       if (!eligible) scene.chain_open = false;
-      if (chain) {
-        ++scene.chained;
+      if (join || chain) {
+        if (join) ++scene.series_joins;
+        else ++scene.chained;
         ++scene.chain_length;
         scene.last_draw_count = draws_this_frame;
-        rtrace("prefix-chained");
+        rtrace(join ? "prefix-series" : "prefix-chained");
       } else if (boundary && batch_resolves && scene.splits && scene.last_draw_count == draws_this_frame &&
                  active_query < 0) {
         ++scene.grouped;
@@ -8369,6 +8385,9 @@ struct Backend::Impl {
         if (strip.pending) ReadStripPair();
         ++scene.splits;
         scene.chain_length = 0;
+        scene.split_draws = draws_this_frame;
+        scene.series_source = small ? src->generation : 0;
+        scene.series_size = dw;
         scene.writes_at_split = bound_writes;
         scene.chain_open = eligible;
         scene.last_draw_count = draws_this_frame;
@@ -8865,10 +8884,10 @@ RenderTexture* Backend::Execute(const FramePacket& f, RenderCommandList* list, u
       if (entry.second.texture && (s.local_textures || entry.second.descriptor >= kFirstTextureDescriptor))
         ++resident;
     REXLOG_INFO("[gr52-scene] guest={} reserve={} free={} resident={} uploads={} deferred={} "
-                "depth_skipped={} depth_draws={} splits={} grouped={} chained={}",
+                "depth_skipped={} depth_draws={} splits={} grouped={} chained={} series={}",
                 f.index, s.texture_reserve, s.AvailableDescriptors(), resident, s.stat_textures,
                 s.scene.deferred, s.scene.depth_skipped, s.scene.depth_draws, s.scene.splits, s.scene.grouped,
-                s.scene.chained);
+                s.scene.chained, s.scene.series_joins);
   }
   if (f.index % 150 == 0) {
     uint64_t rss_kb = 0, avail_mb = 0, heap_live_mb = 0, heap_arena_mb = 0;
