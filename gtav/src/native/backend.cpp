@@ -1944,6 +1944,34 @@ uint64_t SampledHash(const uint8_t* p, uint64_t size) {
 
 }  // namespace
 
+// Readable labels for the GR52 segment profile log (RenderFormat names are useful for spotting
+// which resolve passes cost the most; unknown values fall back to the numeric format).
+const char* Gr52FormatName(RenderFormat f) {
+  switch (f) {
+    case RenderFormat::UNKNOWN: return "UNKNOWN";
+    case RenderFormat::R8G8B8A8_UNORM: return "R8G8B8A8_UNORM";
+    case RenderFormat::B8G8R8A8_UNORM: return "B8G8R8A8_UNORM";
+    case RenderFormat::B5G6R5_UNORM: return "B5G6R5_UNORM";
+    case RenderFormat::R8_UNORM: return "R8_UNORM";
+    case RenderFormat::R8G8_UNORM: return "R8G8_UNORM";
+    case RenderFormat::R16_UNORM: return "R16_UNORM";
+    case RenderFormat::R16_FLOAT: return "R16_FLOAT";
+    case RenderFormat::R16G16_UNORM: return "R16G16_UNORM";
+    case RenderFormat::R16G16_SNORM: return "R16G16_SNORM";
+    case RenderFormat::R16G16_FLOAT: return "R16G16_FLOAT";
+    case RenderFormat::R16G16B16A16_UNORM: return "R16G16B16A16_UNORM";
+    case RenderFormat::R16G16B16A16_SNORM: return "R16G16B16A16_SNORM";
+    case RenderFormat::R16G16B16A16_FLOAT: return "R16G16B16A16_FLOAT";
+    case RenderFormat::R32_FLOAT: return "R32_FLOAT";
+    case RenderFormat::R32G32_FLOAT: return "R32G32_FLOAT";
+    case RenderFormat::R32G32B32A32_FLOAT: return "R32G32B32A32_FLOAT";
+    case RenderFormat::D32_FLOAT: return "D32_FLOAT";
+    case RenderFormat::D32_FLOAT_S8_UINT: return "D32_FLOAT_S8X24";
+    case RenderFormat::D16_UNORM: return "D16_UNORM";
+    default: return "OTHER";
+  }
+}
+
 struct Backend::Impl {
   RenderDevice* device = nullptr;
   std::unique_ptr<RenderDescriptorSet> texture_set, sampler_set;
@@ -2217,7 +2245,7 @@ struct Backend::Impl {
   std::unique_ptr<RenderShader> single_ps;
   std::unique_ptr<RenderPipeline> depth_pack_pipeline;
   std::unique_ptr<RenderPipeline> depth_copy_pipeline;
-  std::function<void(RenderCommandList*)> flush_list;
+  std::function<void(RenderCommandList*, const SegmentInfo&)> flush_list;
   std::unordered_map<uint32_t, std::unique_ptr<RenderPipeline>> resolve_pipelines;  // by destination format
 
   // Upload-ring 2D R32_UINT texture (set 4, binding 0): the guest shaders read constants, vertex
@@ -2690,6 +2718,17 @@ struct Backend::Impl {
   }
   std::string lost_first;
   double t_shader = 0, t_pipeline = 0, t_texture = 0, t_resolve = 0, t_draw = 0;
+  // Async segment hazard waits (GTAV_GR52_ASYNC_PAIR): the callback does the actual wait on the
+  // renderer side; these timers attribute it to Draw / Resolve for the frame budget.
+  std::function<void(const char*)> async_wait;
+  double async_wait_total_ms = 0, t_draw_async_wait = 0, t_resolve_async_wait = 0;
+  void WaitAsyncHazard(const char* reason) {
+    if (!async_wait) return;
+    const auto t0 = std::chrono::steady_clock::now();
+    async_wait(reason);
+    async_wait_total_ms +=
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  }
 
   // Current framebuffer binding.
   const RenderFramebuffer* bound_fb = nullptr;
@@ -3047,6 +3086,10 @@ struct Backend::Impl {
   bool series_resolves = false;
   bool scene_cache = false, batch_resolves = false, chain_resolves = false;
   uint32_t texture_reserve = 0;
+  // Configurable chain/series limits (GTAV_GR52_CHAIN_LIMIT, GTAV_GR52_SERIES_LIMIT,
+  // GTAV_GR52_SERIES_DRAW_LIMIT); defaults reproduce the original 4 / 4 / 64 values.
+  uint32_t chain_limit = 4, series_limit = 4, series_draw_limit = 64;
+  uint32_t segment_id = 0;  // per-frame flush segment counter for the segment profile
   struct SceneStats {
     uint32_t deferred = 0, depth_skipped = 0, depth_draws = 0;
     uint32_t splits = 0, grouped = 0, last_draw_count = 0;
@@ -3055,8 +3098,8 @@ struct Backend::Impl {
     uint64_t series_source = 0;
     uint32_t series_size = 0, split_draws = 0, series_joins = 0;
 
-    bool CanChain(uint32_t draws, uint32_t writes) const {
-      return splits && chain_open && chain_length < 4 && last_rect &&
+    bool CanChain(uint32_t draws, uint32_t writes, uint32_t limit) const {
+      return splits && chain_open && chain_length < limit && last_rect &&
              draws == last_draw_count + 1 && writes == writes_at_split;
     }
   } scene;
@@ -3280,6 +3323,10 @@ struct Backend::Impl {
   }
 
   void BeforeHeapWrite(bool textures) {
+    // The fixed heap descriptor sets are not update-after-bind: mutating one while the previous
+    // async segment's GPU command buffer may still read it is a descriptor race (libmali bus
+    // fault). Wait-on-hazard: the renderer waits for the extra fence if a pair is in flight.
+    WaitAsyncHazard("descriptor");
     bool& bound = textures ? textures_bound : samplers_bound;
     if (!bound) return;
     if (!snapshot_sets) {
@@ -3435,6 +3482,18 @@ struct Backend::Impl {
     series_resolves = std::getenv("GTAV_GR52_SERIES") != nullptr;
     chain_resolves = std::getenv("GTAV_GR52_CHAIN") != nullptr;
     batch_resolves = std::getenv("GTAV_GR52_BATCH_RESOLVES") != nullptr;
+    auto env_uint = [](const char* name, uint32_t def, long lo, long hi) {
+      const char* e = std::getenv(name);
+      if (!e || !*e) return def;
+      char* end = nullptr;
+      const long v = std::strtol(e, &end, 10);
+      if (end == e) return def;
+      return uint32_t(std::clamp(v, lo, hi));
+    };
+    chain_limit = env_uint("GTAV_GR52_CHAIN_LIMIT", 4, 1, 64);
+    series_limit = env_uint("GTAV_GR52_SERIES_LIMIT", 4, 1, 64);
+    series_draw_limit = env_uint("GTAV_GR52_SERIES_DRAW_LIMIT", 64, 1, 4096);
+    REXLOG_INFO("[gr52] limits chain={} series={} series_draw={}", chain_limit, series_limit, series_draw_limit);
     texture_reserve = scene_cache ? 8u : (std::getenv("GTAV_GR52_RESERVE_TARGETS") ? 32u : 0u);
     if (guest64 || resolve_boundary)
       REXLOG_INFO("[gr52] guest64={} resolve_boundary={}", guest64, resolve_boundary);
@@ -7005,7 +7064,11 @@ struct Backend::Impl {
                       flush_draw_n, (unsigned long long)f.index, d.vs_hash, d.ps_hash, d.count, d.indexed, count,
                       depth != nullptr, d.index_address, d.index_size, streams);
         }
-        flush_list(list);
+        SegmentInfo seg;
+        seg.guest = f.index;
+        seg.id = segment_id++;
+        seg.reason = "flush-draw";
+        flush_list(list, seg);
         // flush_list ends the command list, submits, waits and begins a new one: every binding
         // (pipeline layout, pipeline, descriptor sets, vertex buffers, viewports) is gone, while the
         // cached DrawState still says they are bound. Without this the next draw skips setPipeline
@@ -8375,10 +8438,11 @@ struct Backend::Impl {
       const bool same = small && scene.series_source && scene.series_source == src->generation &&
                         scene.series_size == dw;
       if (!same) scene.series_source = 0;
-      const bool join = same && scene.chain_length < 4 && bound_writes == scene.writes_at_split &&
-                        draws_this_frame > scene.last_draw_count && draws_this_frame - scene.split_draws <= 64;
-      const bool chain = eligible && scene.CanChain(draws_this_frame, bound_writes) &&
-                         (!series_resolves || draws_this_frame - scene.split_draws <= 64);
+      const bool join = same && scene.chain_length < series_limit && bound_writes == scene.writes_at_split &&
+                        draws_this_frame > scene.last_draw_count &&
+                        draws_this_frame - scene.split_draws <= series_draw_limit;
+      const bool chain = eligible && scene.CanChain(draws_this_frame, bound_writes, chain_limit) &&
+                         (!series_resolves || draws_this_frame - scene.split_draws <= series_draw_limit);
       if (!eligible) scene.chain_open = false;
       if (join || chain) {
         if (join) ++scene.series_joins;
@@ -8392,7 +8456,21 @@ struct Backend::Impl {
         rtrace("prefix-grouped");
       } else if (flush_list && (resolve_boundary ? boundary : young) && active_query < 0) {
         rtrace("prefix-submit");
-        flush_list(list);
+        SegmentInfo seg;
+        seg.guest = f.index;
+        seg.id = segment_id++;
+        seg.draws = draws_this_frame;
+        seg.src_format = uint32_t(src->format);
+        seg.dst_format = uint32_t(dst_format);
+        seg.width = Sz(dw, s);
+        seg.height = Sz(dh, s);
+        seg.src_name = Gr52FormatName(src->format);
+        seg.dst_name = Gr52FormatName(dst_format);
+        seg.reason = "split";
+        seg.depth = depth_resolve;
+        if (pass_times) PassStamp(list, fmt::format("segment {} end", seg.id));
+        flush_list(list, seg);
+        if (pass_times) PassStamp(list, fmt::format("segment {} begin", segment_id));
         bound_fb = nullptr;
         InvalidateDrawState();
         if (strip.pending) ReadStripPair();
@@ -8514,7 +8592,19 @@ struct Backend::Impl {
           REXLOG_INFO("[native] flush after resolve: frame {} dst {}x{} fmt {} seq {}",
                       (unsigned long long)f.index, dw, dh, uint32_t(dst_format), flush_every_n);
         }
-        flush_list(list);
+        SegmentInfo seg;
+        seg.guest = f.index;
+        seg.id = segment_id++;
+        seg.draws = draws_this_frame;
+        seg.src_format = uint32_t(src->format);
+        seg.dst_format = uint32_t(dst_format);
+        seg.width = Sz(dw, s);
+        seg.height = Sz(dh, s);
+        seg.src_name = Gr52FormatName(src->format);
+        seg.dst_name = Gr52FormatName(dst_format);
+        seg.reason = "flush-resolve";
+        seg.depth = depth_resolve;
+        flush_list(list, seg);
         InvalidateDrawState();  // the flush ended and restarted the list: all bindings are gone
       }
       }
@@ -8657,9 +8747,10 @@ plume::RenderTexture* Backend::LastColorTarget(plume::RenderCommandList* list, u
   return best->texture.get();
 }
 
-void Backend::SetFlushCallback(std::function<void(plume::RenderCommandList*)> cb) {
+void Backend::SetFlushCallback(std::function<void(plume::RenderCommandList*, const SegmentInfo&)> cb) {
   impl_->flush_list = std::move(cb);
 }
+void Backend::SetAsyncWaitCallback(std::function<void(const char*)> cb) { impl_->async_wait = std::move(cb); }
 bool Backend::SpirvListed(const std::string& name) { return g_spirv_preload.Listed(name); }
 const std::string& Backend::LastDrawInfo() { return g_last_draw_info; }
 
@@ -8668,6 +8759,7 @@ RenderTexture* Backend::Execute(const FramePacket& f, RenderCommandList* list, u
   s.frame++;
   s.draws_this_frame = 0;
   s.scene = {};
+  s.segment_id = 0;
   s.previous_vs = s.previous_ps = 0;
   s.reused_sets = 0;
   s.bulk_writes = 0;
@@ -8690,6 +8782,7 @@ RenderTexture* Backend::Execute(const FramePacket& f, RenderCommandList* list, u
   s.notes.clear();
   s.take_notes = REXCVAR_GET(gtav_native_flicker_catch);
   s.t_shader = s.t_pipeline = s.t_texture = s.t_resolve = s.t_draw = 0;
+  s.async_wait_total_ms = s.t_draw_async_wait = s.t_resolve_async_wait = 0;
   s.tile_split = 0;
   s.fetch_candidates = 0;
   s.tile_resolves.clear();
@@ -8766,13 +8859,15 @@ RenderTexture* Backend::Execute(const FramePacket& f, RenderCommandList* list, u
   static const bool profile_draw = std::getenv("GTAV_GR52_TIMING") != nullptr;
   for (const auto& c : f.commands) {
     switch (c.kind) {
-      case CommandKind::kDraw:
+      case CommandKind::kDraw: {
+        const double wait0 = s.async_wait_total_ms;
         if (profile_draw) {
           ScopedMs timer{s.t_draw};
           s.Draw(list, f, f.draws[c.index]);
         } else {
           s.Draw(list, f, f.draws[c.index]);
         }
+        s.t_draw_async_wait += s.async_wait_total_ms - wait0;
         s.pass_draws++;
         DrawsRecorded(c.index + 1);
         if (s.seqdiag) {
@@ -8780,15 +8875,19 @@ RenderTexture* Backend::Execute(const FramePacket& f, RenderCommandList* list, u
           seq_draws++;
         }
         break;
+      }
       case CommandKind::kClear:
         s.Clear(list, f, f.clears[c.index]);
         if (s.seqdiag) flush_draws(), seq += "  clear\n";
         break;
-      case CommandKind::kResolve:
+      case CommandKind::kResolve: {
         s.seq_note.clear();
+        const double wait0 = s.async_wait_total_ms;
         s.Resolve(list, f, f.resolves[c.index]);
+        s.t_resolve_async_wait += s.async_wait_total_ms - wait0;
         if (s.seqdiag) flush_draws(), seq += s.seq_passes + "  " + s.seq_note + "\n", s.seq_passes.clear();
         break;
+      }
       case CommandKind::kQuery: s.Query(list, f.queries[c.index]); break;
     }
   }
@@ -9113,7 +9212,8 @@ const std::vector<Backend::DrawNote>& Backend::LastNotes() const { return impl_-
 
 Backend::FrameStats Backend::LastStats() const {
   return {impl_->stat_draws, impl_->stat_skipped, impl_->stat_pipelines_created, impl_->stat_textures,
-          impl_->stat_rewritten, impl_->t_shader, impl_->t_pipeline, impl_->t_texture, impl_->t_resolve, impl_->t_draw};
+          impl_->stat_rewritten, impl_->t_shader, impl_->t_pipeline, impl_->t_texture, impl_->t_resolve, impl_->t_draw,
+          impl_->t_draw_async_wait, impl_->t_resolve_async_wait};
 }
 
 void Backend::FrameComplete(uint32_t slot) {

@@ -39,7 +39,7 @@ blocker (libmali SIGSEGV during resolves) is already fixed in PR #16–#22; the 
 
 - Board: GR52 MINI, RK3562, 4× Cortex-A53, 1976 MB RAM, Mali-G52 (Bifrost v7), Arm blob
   `g29p1-12eac0`.
-- SSH: `root@192.168.0.246` (Wi-Fi IP can change after reboot; USB-NCM fallback `169.254.170.2`),
+- SSH: `root@192.168.0.134` (Wi-Fi IP can change after reboot; USB-NCM fallback `169.254.170.2`),
   password `archr`. From Windows use `C:\home\vasya\lan_run.ps1` and `askpass.exe`
   (`SSH_ASKPASS=C:\home\vasya\askpass.exe`, `DISPLAY=localhost:0`), `scp.exe` for files.
   Current IP is in `C:\home\vasya\gr52_ip.txt`.
@@ -262,6 +262,125 @@ A/B comparison prefer:
 - compare only frames with matching freq states, and/or stop shortly after reaching the scene.
 `C:\home\vasya\gr52_indexslice_control2.log` is the throttled same-binary control.
 `C:\home\vasya\board_gr52_therm.sh` prints cpufreq/cooling/trip data.
+
+## Experiment #1 — segment profiling / chain limits / inline submit (implemented + tested)
+
+Implemented in the Windows repo (uncommitted), also built/deployed in WSL as `runtime_exp1`
+(`gtav_fast_candidate` md5 `f9078be5723d8282aca1b023a28c3cb7`):
+
+- **`GTAV_GR52_SEGMENT_PROFILE=1`**: `backend.h` gains `Backend::SegmentInfo` and
+  `SetFlushCallback(..., const SegmentInfo&)`; `Resolve`/flush call sites fill guest frame, segment
+  id, cumulative draws, src/dst format names, host size, reason. `renderer.cpp` flush callback
+  measures:
+  - `queue_ms` — push into Submitter -> Submitter worker starts the job (time from `l->end()` to wait
+    for job start);
+  - `submit_ms` — duration of `queue_cmd_->executeCommandLists`;
+  - `wait_ms` — `waitForCommandFenceTimeout` duration (the old `fence` budget component);
+  - `record_ms` — time since previous segment's `l->begin()` (CPU recording between flushes).
+  - Logs `[gr52-segment] guest=N id=N draws=N src=... dst=... size=WxH queue_ms=... submit_ms=...
+    wait_ms=... record_ms=... mode=async|inline` and per-frame
+    `[gr52-segment-frame] guest=N segments=N record_total_ms=... record_between_ms=... queue_ms=...
+    submit_ms=... wait_ms=...`.
+- **Stage B knobs**: `GTAV_GR52_CHAIN_LIMIT` (default 4), `GTAV_GR52_SERIES_LIMIT` (default 4),
+  `GTAV_GR52_SERIES_DRAW_LIMIT` (default 64) parsed in `Backend::Impl::Init` and logged as
+  `[gr52] limits chain= series= series_draw=`. `SceneStats::CanChain` takes the chain limit; the
+  `join`/`chain` conditions in `Resolve` use the new limits while preserving generation,
+  bound_writes, active_query, young, MSAA, depth, subresource checks.
+- **Stage C knob**: `GTAV_GR52_INLINE_SEGMENT_SUBMIT=1` submits intermediate flush segments directly
+  from the render thread after `submitter_.Drain()` (serializes queue access and preserves order of
+  previously queued jobs); the final frame submit still goes through Submitter.
+- New paired GPU timestamp labels around flushes (`segment N end` / `segment N begin`) were added
+  when `--gtav_native_pass_gpu_times=true` is enabled. **Caution**: the first attempt to run with
+  `--gtav_native_pass_gpu_times=true` on 2026-12-15 left the board unreachable (empty log) and needed
+  a physical power cycle; the next run without that flag was stable. Treat GPU timestamp mode as
+  suspect on the Mali blob until retested separately.
+
+### Stage A baseline profile (direct-series, limits 4/4/64, guest 1750–1936)
+
+Log: `C:\home\vasya\gr52_exp1_profile_baseline.log` (screenshot `gr52_exp1_profile.png`).
+`[gr52-budget]` means over `guest>=1700`: total 376.6 ms, draw 150.1, resolve_no_fence 26.2,
+fence 181.8; FPS ~2.6. `[gr52-segment-frame]` means over guest>=1750: **23 segments/frame**,
+record_total 364.7 ms, record_between 170.4 ms, queue 7.2 ms, submit 10.4 ms, wait 183.0 ms.
+Per-flush averages over 187 frames (draws column is cumulative `draws_this_frame`, so burden is in
+the delta since the previous segment):
+
+| id | src -> dst | host size | wait avg ms | record avg ms |
+|---:|---|---|---:|---:|
+| 0 | R8G8B8A8_UNORM -> R8G8B8A8_UNORM | 128x128 | 12.5 | 8.9 |
+| 1–5 | R8G8B8A8_UNORM -> R8G8B8A8_UNORM | 128x128 | 2.6–4.0 | 2.0–8.6 |
+| 6–9 | R8G8B8A8_UNORM -> R8G8B8A8_UNORM | 512x256 | 1.5–1.9 | 0.8–0.9 |
+| **10** | **D32_FLOAT_S8X24 -> R32_FLOAT** | **640x360** | **40.0 (max 75.8)** | **60.4** |
+| 11–12 | R16G16_SNORM -> R16_FLOAT | 256x256 | 8.2–12.0 | 5.7–8.4 |
+| 13–14 | R16G16_SNORM -> R16_FLOAT | 128x128 | 5.3–5.9 | 6.8–7.0 |
+| **15** | **R8G8B8A8_UNORM -> R8_UNORM** | **320x180** | **23.2 (max 52.9)** | **13.1** |
+| 16–18 | R16G16B16A16_FLOAT -> R16G16B16A16_UNORM | 640x360 | 4.9–11.0 | 1.4–9.1 |
+| 19–21 | R16G16B16A16_FLOAT -> R16G16B16A16_FLOAT | 320/160/320 | 4.1–7.5 | 3.1–4.2 |
+| 22 | R16G16B16A16_FLOAT -> R8G8B8A8_UNORM | 640x360 | 10.8 | 9.0 |
+
+Top costs: depth resolve id 10 (~40 ms wait + ~60 ms record of the preceding ~270 draws), id 15
+(~23 ms wait), id 0 (~12.5 ms wait), and the R16F series ids 11–14. `queue+submit` is ~18 ms/frame
+combined; `record_between + wait` (~353 ms) is the dominant serialized CPU/GPU pair.
+
+### Stage B limit sweep (sequentially on GR52, `run_exp1.sh`, logs in `C:\home\vasya\gr52_exp1_suite_*.log`)
+
+| case | chain / series / draw | splits | chained | series | total ms (guest>=1700) | draw | fence |
+|---|---|---:|---:|---:|---:|---:|---:|
+| A baseline | 4 / 4 / 64 | 23 | 10 | 10 | 376.6 | 150.1 | 181.8 |
+| B | 4 / 8 / 64 | 23 | 10 | 10 | 383.9 | 155.5 | 187.1 |
+| C | 4 / 8 / 128 | 21 | 10 | 12 | 395.3 | 162.8 | 191.7 |
+| D | 8 / 8 / 128 | 20 | 11 | 12 | 381.0 | 156.0 | 184.7 |
+| E | 8 / 16 / 128 | 20 | 11 | 12 | 398.7 | 166.4 | 191.6 |
+
+Results: `series_limit` 8→16 and `chain_limit` 4→8 only move splits 23→20 (chained 11, series 12);
+draw limit 128 gives the first 2-split drop, chain limit 8 one more. No stable total/fence win is
+visible; B–E ran sequentially on a hot/throttled board (CPU/GPU scaling dropped during the sweep),
+so these timings are confounded — but the split counters are deterministic and show the current
+chain/series conditions leave many resolves unjoinable for other reasons (generation, draw-count,
+bound_writes, small-resolve eligibility), so simply raising limits will not reach 15–18 splits.
+Next step for split reduction would need relaxing the actual eligibility/grouping logic or
+asynchronous segment recording (double buffering within a frame).
+
+### Stage C inline submit smoke test
+
+Log: `C:\home\vasya\gr52_exp1_inline.log` (screenshot `gr52_exp1_inline.png`), run with
+`GTAV_GR52_INLINE_SEGMENT_SUBMIT=1` + `GTAV_GR52_SEGMENT_PROFILE=1` (limits default). It ran
+stably with no device loss. Per-segment log shows `mode=inline`, `queue_ms≈0.00` (Submitter drain
+is instant; baseline queue was ~7 ms/frame), `submit_ms` 12–19 ms/frame (comparable to baseline
+10 ms/frame) and wait ~185 ms/frame. Total was ~406 ms vs 376 baseline, but the run was heavily
+CPU-throttled (`maxf` dropped to 1.2–1.4 GHz, `draw` 169 ms), so no clean performance conclusion;
+inline removes submitter wake-up latency only (~5–7 ms/frame) and preserves fence/GPU ordering.
+
+## EXP2 Stage A — potential overlap analysis (from `gr52_exp1_profile_baseline.log`)
+
+Script: `C:\home\vasya\exp2_stage_a.py`; analyzed 186 complete frames (`guest 1750–1935`, 23
+segments each). Formula:
+`potential_overlap_ms = sum(min(segment[i].wait_ms, segment[i+1].record_ms))`, i.e. pairing the
+fence wait of flush/segment `i` with the CPU recording time that produces the next segment `i+1`.
+
+- **Mean potential overlap: 82.38 ms/frame** (median 81.43, min 62.49, max 112.00).
+- Frame (self) wait total mean 183.0 ms, record total 170.4 ms — enough headroom to bring
+  376.6 ms/frame toward ~295–300 ms if fully hidden (dependencies and driver limits ignored).
+- Top boundaries by average overlap:
+
+| boundary i -> i+1 | avg wait_i | avg next_record | avg overlap | next resolve |
+|---:|---:|---:|---:|---|
+| 16 -> 17 | 10.97 | 9.13 | **8.83** | R16G16B16A16_FLOAT -> R16G16B16A16_UNORM 640x360 |
+| 11 -> 12 | 12.03 | 8.38 | **8.23** | R16G16_SNORM -> R16_FLOAT 256x256 |
+| 15 -> 16 | 23.18 | 6.48 | **6.48** | R16G16B16A16_FLOAT -> R16G16B16A16_UNORM 640x360 |
+| 12 -> 13 | 8.24 | 6.79 | 6.22 | R16G16_SNORM -> R16_FLOAT 128x128 |
+| 10 -> 11 | 39.91 | 5.69 | 5.69 | R16G16_SNORM -> R16_FLOAT 256x256 |
+| 21 -> 22 | 5.61 | 8.97 | 5.59 | R16G16B16A16_FLOAT -> R8G8B8A8_UNORM 640x360 |
+| 13 -> 14 | 5.90 | 7.01 | 5.51 | R16G16_SNORM -> R16_FLOAT 128x128 |
+| 14 -> 15 | 5.33 | 13.15 | 5.33 | R8G8B8A8_UNORM -> R8_UNORM 320x180 |
+| 0 -> 1 | 12.51 | 4.85 | 4.80 | R8G8B8A8 -> R8G8B8A8 128x128 |
+| 18 -> 19 | 4.86 | 4.17 | 3.91 | R16G16B16A16_FLOAT -> R16G16B16A16_FLOAT 320x180 |
+
+- **Boundary before segment 10**: i=9 has wait 1.52 ms, next_record (id 10 = the 270-draw segment)
+  60.36 ms, so overlap is only **1.52 ms**. The 60 ms recording of segment 10 happens while the
+  previous GPU wait is tiny; the 39.9 ms wait of id 10 can only overlap with id 11's 5.69 ms record.
+  So the heavy 270-draw/60 ms stretch is a serialization point; double-buffering the existing
+  resolve boundaries alone hides min(wait_i, record_{i+1}) as tabulated, not the full 60 ms.
+- Full per-boundary table in `C:\home\vasya\exp2_stage_a_result.txt` (generated by the script).
 
 ## Resolution / visual-quality note (relevant to optimization trade-offs)
 

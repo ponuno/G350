@@ -39,8 +39,22 @@ class Backend {
   // transitioned to SHADER_READ for a blit: the screenshot path uses it when the frame has no front
   // buffer because resolves are disabled.
   plume::RenderTexture* LastColorTarget(plume::RenderCommandList* list, uint32_t* descriptor);
+  // Metadata about the resolve segment a flush callback is about to submit (GTAV_GR52_SEGMENT_PROFILE).
+  struct SegmentInfo {
+    uint64_t guest = 0;
+    uint32_t id = 0;
+    uint32_t draws = 0;
+    uint32_t src_format = 0;
+    uint32_t dst_format = 0;
+    uint32_t width = 0;   // host (scaled) width of the resolve destination
+    uint32_t height = 0;
+    const char* src_name = "";
+    const char* dst_name = "";
+    const char* reason = "";
+    bool depth = false;
+  };
   // Optional: end+submit+wait+begin the list being recorded (G350/Mali flush between segments).
-  void SetFlushCallback(std::function<void(plume::RenderCommandList*)> cb);
+  void SetFlushCallback(std::function<void(plume::RenderCommandList*, const SegmentInfo&)> cb);
   // <name> (e.g. "ps_<HASH>.spv") was in the SPIR-V folder read at start-up (no disk access).
   static bool SpirvListed(const std::string& name);
   // One-line description of the last draw issued (for the device-lost log).
@@ -71,7 +85,11 @@ class Backend {
     uint32_t rewritten;  // draws whose guest data changed since the D3D call, drawn without a copy
     double shader_ms, pipeline_ms, texture_ms, resolve_ms;  // time in cache misses / resolves
     double draw_ms;  // inclusive guest Draw wall time when GR52 timing is enabled
+    double draw_async_wait_ms, resolve_async_wait_ms;  // forced async hazard waits inside Draw / Resolve
   };
+  // Async segment support: backend calls this before mutating a resource that an in-flight GPU
+  // segment may still read (the renderer waits for the previous segment's fence when needed).
+  void SetAsyncWaitCallback(std::function<void(const char*)> cb);
   FrameStats LastStats() const;
 
   // One line per draw of the last executed frame, for the glitch inspector (--gtav_native_flicker_catch).

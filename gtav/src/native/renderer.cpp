@@ -52,6 +52,7 @@ __attribute__((constructor)) void GtavInstallCrashHandler() {
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <chrono>
 #include <condition_variable>
 #include <deque>
@@ -179,6 +180,147 @@ constexpr uint32_t kSwapchainBuffers = 3;
 // here also fails to create a graphics pipeline rendering into B8G8R8A8_UNORM, so use RGBA8
 // everywhere; the Wayland compositor advertises both.
 constexpr plume::RenderFormat kSwapchainFormat = plume::RenderFormat::R8G8B8A8_UNORM;
+
+// Stable wrapper around the currently active raw command list. The backend receives this pointer
+// once per frame; async segment pairs can switch its target between the main list and the extra
+// list without changing any pointer the backend holds. Always pass the raw list (target()) to
+// RenderCommandQueue::executeCommandLists: Plume static_casts it to VulkanCommandList.
+class ActiveCommandList final : public plume::RenderCommandList {
+ public:
+  void setTarget(plume::RenderCommandList* target) { target_ = target; }
+  plume::RenderCommandList* target() const { return target_; }
+  void begin() override { target_->begin(); }
+  void end() override { target_->end(); }
+  void barriers(plume::RenderBarrierStages stages, const plume::RenderBufferBarrier* bufferBarriers,
+                uint32_t bufferBarriersCount, const plume::RenderTextureBarrier* textureBarriers,
+                uint32_t textureBarriersCount) override {
+    target_->barriers(stages, bufferBarriers, bufferBarriersCount, textureBarriers, textureBarriersCount);
+  }
+  void dispatch(uint32_t x, uint32_t y, uint32_t z) override { target_->dispatch(x, y, z); }
+  void traceRays(uint32_t width, uint32_t height, uint32_t depth, plume::RenderBufferReference shaderBindingTable,
+                 const plume::RenderShaderBindingGroupsInfo& groups) override {
+    target_->traceRays(width, height, depth, shaderBindingTable, groups);
+  }
+  void drawInstanced(uint32_t vertexCountPerInstance, uint32_t instanceCount, uint32_t startVertexLocation,
+                     uint32_t startInstanceLocation) override {
+    target_->drawInstanced(vertexCountPerInstance, instanceCount, startVertexLocation, startInstanceLocation);
+  }
+  void drawIndexedInstanced(uint32_t indexCountPerInstance, uint32_t instanceCount, uint32_t startIndexLocation,
+                            int32_t baseVertexLocation, uint32_t startInstanceLocation) override {
+    target_->drawIndexedInstanced(indexCountPerInstance, instanceCount, startIndexLocation, baseVertexLocation,
+                                  startInstanceLocation);
+  }
+  void setPipeline(const plume::RenderPipeline* pipeline) override { target_->setPipeline(pipeline); }
+  void setComputePipelineLayout(const plume::RenderPipelineLayout* layout) override {
+    target_->setComputePipelineLayout(layout);
+  }
+  void setComputePushConstants(uint32_t rangeIndex, const void* data, uint32_t offset, uint32_t size) override {
+    target_->setComputePushConstants(rangeIndex, data, offset, size);
+  }
+  void setComputeDescriptorSet(plume::RenderDescriptorSet* set, uint32_t setIndex) override {
+    target_->setComputeDescriptorSet(set, setIndex);
+  }
+  void setGraphicsPipelineLayout(const plume::RenderPipelineLayout* layout) override {
+    target_->setGraphicsPipelineLayout(layout);
+  }
+  void setGraphicsPushConstants(uint32_t rangeIndex, const void* data, uint32_t offset, uint32_t size) override {
+    target_->setGraphicsPushConstants(rangeIndex, data, offset, size);
+  }
+  void setGraphicsDescriptorSet(plume::RenderDescriptorSet* set, uint32_t setIndex) override {
+    target_->setGraphicsDescriptorSet(set, setIndex);
+  }
+  void setGraphicsDescriptorSetDynamic(plume::RenderDescriptorSet* set, uint32_t setIndex,
+                                       const uint32_t* dynamicOffsets, uint32_t dynamicOffsetCount) override {
+    target_->setGraphicsDescriptorSetDynamic(set, setIndex, dynamicOffsets, dynamicOffsetCount);
+  }
+  void setGraphicsRootDescriptor(plume::RenderBufferReference bufferReference, uint32_t rootDescriptorIndex) override {
+    target_->setGraphicsRootDescriptor(bufferReference, rootDescriptorIndex);
+  }
+  void setRaytracingPipelineLayout(const plume::RenderPipelineLayout* layout) override {
+    target_->setRaytracingPipelineLayout(layout);
+  }
+  void setRaytracingPushConstants(uint32_t rangeIndex, const void* data, uint32_t offset, uint32_t size) override {
+    target_->setRaytracingPushConstants(rangeIndex, data, offset, size);
+  }
+  void setRaytracingDescriptorSet(plume::RenderDescriptorSet* set, uint32_t setIndex) override {
+    target_->setRaytracingDescriptorSet(set, setIndex);
+  }
+  void setIndexBuffer(const plume::RenderIndexBufferView* view) override { target_->setIndexBuffer(view); }
+  void setVertexBuffers(uint32_t startSlot, const plume::RenderVertexBufferView* views, uint32_t viewCount,
+                        const plume::RenderInputSlot* inputSlots) override {
+    target_->setVertexBuffers(startSlot, views, viewCount, inputSlots);
+  }
+  void setViewports(const plume::RenderViewport* viewports, uint32_t count) override {
+    target_->setViewports(viewports, count);
+  }
+  void setScissors(const plume::RenderRect* scissorRects, uint32_t count) override {
+    target_->setScissors(scissorRects, count);
+  }
+  void setFramebuffer(const plume::RenderFramebuffer* framebuffer) override {
+    target_->setFramebuffer(framebuffer);
+  }
+  void setDepthBias(float depthBias, float depthBiasClamp, float slopeScaledDepthBias) override {
+    target_->setDepthBias(depthBias, depthBiasClamp, slopeScaledDepthBias);
+  }
+  void clearColor(uint32_t attachmentIndex, plume::RenderColor colorValue, const plume::RenderRect* clearRects,
+                  uint32_t clearRectsCount) override {
+    target_->clearColor(attachmentIndex, colorValue, clearRects, clearRectsCount);
+  }
+  void clearDepthStencil(bool clearDepth, bool clearStencil, float depthValue, uint32_t stencilValue,
+                         const plume::RenderRect* clearRects, uint32_t clearRectsCount) override {
+    target_->clearDepthStencil(clearDepth, clearStencil, depthValue, stencilValue, clearRects, clearRectsCount);
+  }
+  void copyBufferRegion(plume::RenderBufferReference dstBuffer, plume::RenderBufferReference srcBuffer,
+                        uint64_t size) override {
+    target_->copyBufferRegion(dstBuffer, srcBuffer, size);
+  }
+  void copyTextureRegion(const plume::RenderTextureCopyLocation& dstLocation,
+                         const plume::RenderTextureCopyLocation& srcLocation, uint32_t dstX, uint32_t dstY,
+                         uint32_t dstZ, const plume::RenderBox* srcBox) override {
+    target_->copyTextureRegion(dstLocation, srcLocation, dstX, dstY, dstZ, srcBox);
+  }
+  void copyBuffer(const plume::RenderBuffer* dstBuffer, const plume::RenderBuffer* srcBuffer) override {
+    target_->copyBuffer(dstBuffer, srcBuffer);
+  }
+  void copyTexture(const plume::RenderTexture* dstTexture, const plume::RenderTexture* srcTexture) override {
+    target_->copyTexture(dstTexture, srcTexture);
+  }
+  void resolveTexture(const plume::RenderTexture* dstTexture, const plume::RenderTexture* srcTexture) override {
+    target_->resolveTexture(dstTexture, srcTexture);
+  }
+  void resolveTextureRegion(const plume::RenderTexture* dstTexture, uint32_t dstX, uint32_t dstY,
+                            const plume::RenderTexture* srcTexture, const plume::RenderRect* srcRect,
+                            plume::RenderResolveMode resolveMode) override {
+    target_->resolveTextureRegion(dstTexture, dstX, dstY, srcTexture, srcRect, resolveMode);
+  }
+  void buildBottomLevelAS(const plume::RenderAccelerationStructure* dstAS, plume::RenderBufferReference scratchBuffer,
+                          const plume::RenderBottomLevelASBuildInfo& info) override {
+    target_->buildBottomLevelAS(dstAS, scratchBuffer, info);
+  }
+  void buildTopLevelAS(const plume::RenderAccelerationStructure* dstAS, plume::RenderBufferReference scratchBuffer,
+                       plume::RenderBufferReference instancesBuffer, const plume::RenderTopLevelASBuildInfo& info) override {
+    target_->buildTopLevelAS(dstAS, scratchBuffer, instancesBuffer, info);
+  }
+  void discardTexture(const plume::RenderTexture* texture) override { target_->discardTexture(texture); }
+  void resetQueryPool(const plume::RenderQueryPool* queryPool, uint32_t first, uint32_t count) override {
+    target_->resetQueryPool(queryPool, first, count);
+  }
+  void writeTimestamp(const plume::RenderQueryPool* queryPool, uint32_t queryIndex) override {
+    target_->writeTimestamp(queryPool, queryIndex);
+  }
+  void beginOcclusionQuery(const plume::RenderQueryPool* queryPool, uint32_t queryIndex) override {
+    target_->beginOcclusionQuery(queryPool, queryIndex);
+  }
+  void endOcclusionQuery(const plume::RenderQueryPool* queryPool, uint32_t queryIndex) override {
+    target_->endOcclusionQuery(queryPool, queryIndex);
+  }
+  void setFragmentShadingRate(uint32_t width, uint32_t height) override {
+    target_->setFragmentShadingRate(width, height);
+  }
+
+ private:
+  plume::RenderCommandList* target_ = nullptr;
+};
 
 class Renderer {
  public:
@@ -683,36 +825,126 @@ class Renderer {
       fences_[i] = device_->createCommandFence();
       acquires_[i] = device_->createCommandSemaphore();
       gpu_times_[i] = device_->createQueryPool(2);
+      async_state_[i] = AsyncPairState{};
+      async_state_[i].extra_list = queue_cmd_->createCommandList();
+      async_state_[i].extra_fence = device_->createCommandFence();
     }
+    ParseAsyncConfig();
+    if (async_pair_enabled_)
+      REXLOG_INFO("[gr52] async_pair=1 mask=0x{:X} start={} end={} trace={}", async_mask_, async_start_frame_,
+                  async_end_frame_, async_trace_);
     CreateFramebuffers();
     REXLOG_INFO("[native] init: framebuffers created, backend init");
     backend_ok_ = backend_.Init(device_.get());
+    backend_.SetAsyncWaitCallback([this](const char* reason) { AsyncWaitForPrevious(reason); });
     const bool boundary = std::getenv("GTAV_GR52_RESOLVE_BOUNDARY") != nullptr;
+    boundary_mode_ = boundary;
     if (boundary || std::getenv("GTAV_FLUSH_NEW_FB")) {
-      backend_.SetFlushCallback([this, boundary](plume::RenderCommandList* l) {
-        if (boundary && l != lists_[slot_].get()) {
+      backend_.SetFlushCallback([this, boundary](plume::RenderCommandList* l, const Backend::SegmentInfo& seg) {
+        const plume::RenderCommandList* expected =
+            async_proxy_active_ ? static_cast<const plume::RenderCommandList*>(&active_list_) : lists_[slot_].get();
+        if (boundary && l != expected) {
           REXLOG_ERROR("[gr52] resolve boundary requires direct recording");
           _exit(92);
         }
         if (flush_broken_) return;  // a segment already failed to finish: the device is suspect
-        l->end();
-        const plume::RenderCommandList* lists = l;
+        auto steady_ms = [](auto d) { return std::chrono::duration<double, std::milli>(d).count(); };
+        const auto t_flush_start = std::chrono::steady_clock::now();
+        const double record_ms = segment_profile_ ? steady_ms(t_flush_start - segment_last_end_) : 0.0;
+        plume::RenderCommandList* cur = async_proxy_active_ ? active_list_.target() : l;
+        if (!cur) {
+          REXLOG_ERROR("[gr52] flush callback with no active command list");
+          _exit(92);
+        }
+        if (async_proxy_active_ && async_state_[slot_].recording_extra) {
+          // Finish the async pair at the next resolve boundary: extra_list holds the segment that
+          // was recorded while the previous GPU segment was running. Wait for the previous fence
+          // (remaining wait), submit/wait extra_list synchronously, then switch back to main_list.
+          AsyncFinishPair(seg, record_ms);
+          segment_last_end_ = std::chrono::steady_clock::now();
+          return;
+        }
+        if (async_proxy_active_ && async_pair_enabled_ && boundary && !inline_segment_submit_ && seg.id < 64 &&
+            ((async_mask_ >> seg.id) & 1ull) && seg.guest >= async_start_frame_ && seg.guest <= async_end_frame_) {
+          if (cur != lists_[slot_].get()) {
+            static uint32_t list_skip_logs = 0;
+            if (list_skip_logs++ < 8)
+              REXLOG_WARN("[gr52-async] skip boundary {} guest={}: active list is not main", seg.id, seg.guest);
+          } else if (!AsyncBoundarySignature(seg.id, seg)) {
+            static uint32_t sig_skip_logs = 0;
+            if (sig_skip_logs++ < 8)
+              REXLOG_INFO("[gr52-async] skip boundary {} guest={}: signature mismatch src={} dst={} {}x{} draws={}",
+                          seg.id, seg.guest, (seg.src_name && *seg.src_name) ? seg.src_name : "?",
+                          (seg.dst_name && *seg.dst_name) ? seg.dst_name : "?", seg.width, seg.height, seg.draws);
+          } else {
+            AsyncStartPair(cur, seg, record_ms);
+            segment_last_end_ = std::chrono::steady_clock::now();
+            return;
+          }
+        }
+        std::shared_ptr<SegmentTiming> timing;
+        if (segment_profile_ && !inline_segment_submit_) {
+          timing = std::make_shared<SegmentTiming>();
+          timing->push_ns.store(NowNs(), std::memory_order_release);
+        }
+        cur->end();
+        const plume::RenderCommandList* lists = cur;
         auto* fence = fences_[slot_].get();
-        submitter_.Push([this, lists, fence] {
-          const plume::RenderCommandList* l = lists;
-          queue_cmd_->executeCommandLists(&l, 1, nullptr, 0, nullptr, 0, fence);
-        });
+        double inline_queue_ms = 0, inline_submit_ms = 0;
+        if (inline_segment_submit_) {
+          // Preserve the order of previously queued queue_cmd_ submissions: wait for the Submitter
+          // worker to finish its jobs, then submit this segment directly on the render thread.
+          const auto o0 = std::chrono::steady_clock::now();
+          submitter_.Drain();
+          inline_queue_ms = steady_ms(std::chrono::steady_clock::now() - o0);
+          const plume::RenderCommandList* l2 = cur;
+          const auto s0 = std::chrono::steady_clock::now();
+          queue_cmd_->executeCommandLists(&l2, 1, nullptr, 0, nullptr, 0, fence);
+          inline_submit_ms = steady_ms(std::chrono::steady_clock::now() - s0);
+        } else {
+          submitter_.Push([this, lists, fence, timing] {
+            if (timing) timing->start_ns.store(NowNs(), std::memory_order_release);
+            const plume::RenderCommandList* l = lists;
+            queue_cmd_->executeCommandLists(&l, 1, nullptr, 0, nullptr, 0, fence);
+            if (timing) timing->end_ns.store(NowNs(), std::memory_order_release);
+          });
+        }
         // A Mali job that hit a GPU fault never signals its fence; waiting forever turned the
         // renderer into a zombie (swap waits timing out, the guest running ahead, then a crash).
         // Wait bounded, log and stop flushing this frame instead.
         const uint64_t timeout_s = boundary ? 15 : 2;
-        const auto start = gr52_timing_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        const auto wait_start = std::chrono::steady_clock::now();
+        const auto start = gr52_timing_ ? wait_start : std::chrono::steady_clock::time_point{};
         const bool done = queue_cmd_->waitForCommandFenceTimeout(fence, timeout_s * 1000000000ull);
+        const auto wait_end = std::chrono::steady_clock::now();
         if (gr52_timing_) {
-          gr52_wait_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+          gr52_wait_ms_ += steady_ms(wait_end - start);
           ++gr52_segments_;
         }
-        if (done) queue_cmd_->resetCommandFence(fence);
+        if (done) {
+          double queue_ms = inline_queue_ms, submit_ms = inline_submit_ms;
+          if (segment_profile_ && !inline_segment_submit_ && timing) {
+            const uint64_t push_ns = timing->push_ns.load(std::memory_order_acquire);
+            const uint64_t start_ns = timing->start_ns.load(std::memory_order_acquire);
+            const uint64_t end_ns = timing->end_ns.load(std::memory_order_acquire);
+            queue_ms = start_ns > push_ns ? double(start_ns - push_ns) / 1e6 : 0.0;
+            submit_ms = end_ns > start_ns ? double(end_ns - start_ns) / 1e6 : 0.0;
+          }
+          if (segment_profile_) {
+            const double wait_ms = steady_ms(wait_end - wait_start);
+            REXLOG_INFO("[gr52-segment] guest={} id={} draws={} src={} dst={} size={}x{} queue_ms={:.2f} "
+                        "submit_ms={:.2f} wait_ms={:.2f} record_ms={:.2f} mode={}",
+                        seg.guest, seg.id, seg.draws, (seg.src_name && *seg.src_name) ? seg.src_name : "?",
+                        (seg.dst_name && *seg.dst_name) ? seg.dst_name : "?", seg.width, seg.height, queue_ms,
+                        submit_ms, wait_ms, record_ms, inline_segment_submit_ ? "inline" : "async");
+            frame_segments_++;
+            frame_wait_ms_ += wait_ms;
+            frame_queue_ms_ += queue_ms;
+            frame_submit_ms_ += submit_ms;
+            frame_record_ms_ += record_ms;
+          }
+          queue_cmd_->resetCommandFence(fence);
+        }
         if (!done) {
           REXLOG_ERROR("[native] flush segment unfinished after {} s, device_lost={} last draw: {}",
                        timeout_s, queue_cmd_->isDeviceLost(), Backend::LastDrawInfo());
@@ -726,9 +958,13 @@ class Renderer {
           }
           return;
         }
-        l->begin();
+        cur->begin();
+        segment_last_end_ = std::chrono::steady_clock::now();
       });
     }
+    if (segment_profile_ || inline_segment_submit_)
+      REXLOG_INFO("[gr52] segment_profile={} inline_segment_submit={}",
+                  segment_profile_, inline_segment_submit_);
     REXLOG_INFO("[native] init: done");
     if (!backend_ok_) REXLOG_ERROR("[native] backend init failed; showing clear color only");
     StartWatchdog();
@@ -759,6 +995,8 @@ class Renderer {
     list_ = nullptr;
     swap_target_ = nullptr;
     swap_image_ = 0;
+    async_proxy_active_ = false;
+    active_list_.setTarget(nullptr);
     if (abandon) {
       if (deferred_) deferred_.release();  // ~DeferredCommandList joins its (stuck) replay thread
       backend_.Detach();
@@ -771,6 +1009,13 @@ class Renderer {
       for (auto& f : fences_) f.release();
       for (auto& s : acquires_) s.release();
       for (auto& q : gpu_times_) q.release();
+      for (auto& a : async_state_) {
+        a.extra_list.release();
+        a.extra_fence.release();
+        a.pending = false;
+        a.recording_extra = false;
+        a.pair_start_timing.reset();
+      }
       swapchain_.release();
       present_queue_.release();
       queue_cmd_.release();
@@ -787,6 +1032,11 @@ class Renderer {
         acquires_[i].reset();
         gpu_times_[i].reset();
         gpu_timed_[i] = false;
+        async_state_[i].extra_list.reset();
+        async_state_[i].extra_fence.reset();
+        async_state_[i].pending = false;
+        async_state_[i].recording_extra = false;
+        async_state_[i].pair_start_timing.reset();
       }
       swapchain_.reset();
       present_queue_.reset();
@@ -1248,6 +1498,305 @@ class Renderer {
                         .count());
   }
 
+  // ---- EXP2: async segment pair (GTAV_GR52_ASYNC_PAIR) --------------------------------------
+  void ParseAsyncConfig() {
+    if (async_config_parsed_) return;
+    async_config_parsed_ = true;
+    auto env_u64 = [](const char* name, uint64_t def) -> uint64_t {
+      const char* e = std::getenv(name);
+      if (!e || !*e) return def;
+      char* end = nullptr;
+      const unsigned long long v = std::strtoull(e, &end, 0);
+      return end == e ? def : uint64_t(v);
+    };
+    async_pair_enabled_ = std::getenv("GTAV_GR52_ASYNC_PAIR") != nullptr;
+    const char* m = std::getenv("GTAV_GR52_ASYNC_MASK");
+    async_mask_ = (m && *m) ? env_u64("GTAV_GR52_ASYNC_MASK", 0) : (async_pair_enabled_ ? (1ull << 16) : 0ull);
+    async_start_frame_ = env_u64("GTAV_GR52_ASYNC_START_FRAME", 1750);
+    async_end_frame_ = env_u64("GTAV_GR52_ASYNC_END_FRAME", 1950);
+    async_trace_ = std::getenv("GTAV_GR52_ASYNC_TRACE") != nullptr;
+  }
+
+  bool AsyncBoundarySignature(uint32_t id, const Backend::SegmentInfo& seg) const {
+    auto match = [&](const char* s, const char* d, uint32_t w, uint32_t h) {
+      return seg.src_name && seg.dst_name && std::strcmp(seg.src_name, s) == 0 &&
+             std::strcmp(seg.dst_name, d) == 0 && seg.width == w && seg.height == h;
+    };
+    switch (id) {
+      case 0:
+      case 2:
+      case 4: return match("R8G8B8A8_UNORM", "R8G8B8A8_UNORM", 128, 128);
+      case 6:
+      case 8: return match("R8G8B8A8_UNORM", "R8G8B8A8_UNORM", 512, 256);
+      case 11: return match("R16G16_SNORM", "R16_FLOAT", 256, 256);
+      case 12:
+      case 14: return match("R16G16_SNORM", "R16_FLOAT", 128, 128);
+      case 15: return match("R8G8B8A8_UNORM", "R8_UNORM", 320, 180);
+      case 16:
+      case 18: return match("R16G16B16A16_FLOAT", "R16G16B16A16_UNORM", 640, 360);
+      case 21: return match("R16G16B16A16_FLOAT", "R16G16B16A16_FLOAT", 320, 180);
+      default: return false;
+    }
+  }
+
+  // Called from the backend before mutating a descriptor heap that an in-flight async segment may
+  // read. Wait for the main-list extra fence; continuing to record into extra_list is still fine.
+  void AsyncWaitForPrevious(const char* reason) {
+    auto& st = async_state_[slot_];
+    if (!st.pending) return;
+    auto steady_ms = [](auto d) { return std::chrono::duration<double, std::milli>(d).count(); };
+    const auto t0 = std::chrono::steady_clock::now();
+    const uint64_t timeout_ns = (boundary_mode_ ? 15ull : 2ull) * 1000000000ull;
+    const bool done = queue_cmd_->waitForCommandFenceTimeout(st.extra_fence.get(), timeout_ns);
+    const double waited = steady_ms(std::chrono::steady_clock::now() - t0);
+    if (done) queue_cmd_->resetCommandFence(st.extra_fence.get());
+    st.pending = false;
+    st.pair_forced_waits++;
+    st.pair_forced_wait_ms += waited;
+    st.pair_hazard = reason ? reason : "unknown";
+    async_budget_.forced_waits++;
+    if (reason && std::strstr(reason, "descriptor")) async_budget_.descriptor_hazards++;
+    else if (reason && std::strstr(reason, "buffer")) async_budget_.buffer_hazards++;
+    else if (reason && std::strstr(reason, "readback")) async_budget_.readback_hazards++;
+    if (!done) {
+      REXLOG_ERROR("[gr52-async] hazard wait ({}) fence unfinished after {:.1f} ms, device_lost={} last draw: {}",
+                   reason ? reason : "?", waited, queue_cmd_->isDeviceLost(), Backend::LastDrawInfo());
+      flush_broken_ = true;
+      device_lost_requested_.store(true, std::memory_order_release);
+    }
+  }
+
+  void AsyncStartPair(plume::RenderCommandList* cur, const Backend::SegmentInfo& seg, double record_ms) {
+    auto steady_ms = [](auto d) { return std::chrono::duration<double, std::milli>(d).count(); };
+    auto& st = async_state_[slot_];
+    st.pair_guest = seg.guest;
+    st.pair_segment = seg.id;
+    st.pair_draws = seg.draws;
+    st.pair_w = seg.width;
+    st.pair_h = seg.height;
+    st.pair_src_name = seg.src_name ? seg.src_name : "";
+    st.pair_dst_name = seg.dst_name ? seg.dst_name : "";
+    st.pair_record_i_ms = record_ms;
+    st.pair_switch_ms = 0;
+    st.pair_forced_wait_ms = 0;
+    st.pair_remaining_wait_ms = 0;
+    st.pair_forced_waits = 0;
+    st.pair_hazard = "none";
+    std::shared_ptr<SegmentTiming> timing;
+    if (segment_profile_) {
+      timing = std::make_shared<SegmentTiming>();
+      timing->push_ns.store(NowNs(), std::memory_order_release);
+    }
+    st.pair_start_timing = timing;
+    cur->end();
+    auto* extra_fence = st.extra_fence.get();
+    const plume::RenderCommandList* raw = cur;
+    submitter_.Push([this, raw, extra_fence, timing] {
+      if (timing) timing->start_ns.store(NowNs(), std::memory_order_release);
+      const plume::RenderCommandList* l = raw;
+      queue_cmd_->executeCommandLists(&l, 1, nullptr, 0, nullptr, 0, extra_fence);
+      if (timing) timing->end_ns.store(NowNs(), std::memory_order_release);
+    });
+    st.pending = true;
+    const auto t_sw = std::chrono::steady_clock::now();
+    st.extra_list->begin();
+    active_list_.setTarget(st.extra_list.get());
+    st.pair_switch_ms += steady_ms(std::chrono::steady_clock::now() - t_sw);
+    st.recording_extra = true;
+    async_budget_.pairs++;
+  }
+
+  void AsyncFinishPair(const Backend::SegmentInfo& seg, double record_ms) {
+    auto steady_ms = [](auto d) { return std::chrono::duration<double, std::milli>(d).count(); };
+    auto& st = async_state_[slot_];
+    st.extra_list->end();
+    double remaining_wait = 0;
+    const uint64_t timeout_ns = (boundary_mode_ ? 15ull : 2ull) * 1000000000ull;
+    if (st.pending) {
+      const auto w0 = std::chrono::steady_clock::now();
+      const bool done = queue_cmd_->waitForCommandFenceTimeout(st.extra_fence.get(), timeout_ns);
+      const auto w1 = std::chrono::steady_clock::now();
+      remaining_wait = steady_ms(w1 - w0);
+      if (gr52_timing_) {
+        gr52_wait_ms_ += remaining_wait;
+        ++gr52_segments_;
+      }
+      if (!done) {
+        REXLOG_ERROR("[gr52-async] extra fence unfinished after {:.1f} ms, device_lost={} last draw: {}",
+                     remaining_wait, queue_cmd_->isDeviceLost(), Backend::LastDrawInfo());
+        flush_broken_ = true;
+        st.pending = false;
+        if (boundary_mode_ || std::getenv("GTAV_FLUSH_EXIT") != nullptr) {
+          REXLOG_ERROR("[native] flush fault: exiting to keep the device alive");
+          _exit(90);
+        }
+        return;
+      }
+      queue_cmd_->resetCommandFence(st.extra_fence.get());
+      st.pending = false;
+    }
+    st.pair_remaining_wait_ms = remaining_wait;
+    std::shared_ptr<SegmentTiming> timing2;
+    if (segment_profile_) {
+      timing2 = std::make_shared<SegmentTiming>();
+      timing2->push_ns.store(NowNs(), std::memory_order_release);
+    }
+    auto* nfence = fences_[slot_].get();
+    const plume::RenderCommandList* raw_extra = st.extra_list.get();
+    submitter_.Push([this, raw_extra, nfence, timing2] {
+      if (timing2) timing2->start_ns.store(NowNs(), std::memory_order_release);
+      const plume::RenderCommandList* l = raw_extra;
+      queue_cmd_->executeCommandLists(&l, 1, nullptr, 0, nullptr, 0, nfence);
+      if (timing2) timing2->end_ns.store(NowNs(), std::memory_order_release);
+    });
+    const auto w2 = std::chrono::steady_clock::now();
+    const bool done2 = queue_cmd_->waitForCommandFenceTimeout(nfence, timeout_ns);
+    const auto w3 = std::chrono::steady_clock::now();
+    const double wait_next = steady_ms(w3 - w2);
+    if (gr52_timing_) {
+      gr52_wait_ms_ += wait_next;
+      ++gr52_segments_;
+    }
+    if (!done2) {
+      REXLOG_ERROR("[gr52-async] extra-list fence unfinished after {:.1f} ms, device_lost={} last draw: {}",
+                   wait_next, queue_cmd_->isDeviceLost(), Backend::LastDrawInfo());
+      flush_broken_ = true;
+      st.pending = false;
+      if (boundary_mode_ || std::getenv("GTAV_FLUSH_EXIT") != nullptr) {
+        REXLOG_ERROR("[native] flush fault: exiting to keep the device alive");
+        _exit(90);
+      }
+      return;
+    }
+    queue_cmd_->resetCommandFence(nfence);
+    const auto sw0 = std::chrono::steady_clock::now();
+    active_list_.setTarget(lists_[slot_].get());
+    lists_[slot_]->begin();
+    st.pair_switch_ms += steady_ms(std::chrono::steady_clock::now() - sw0);
+    st.recording_extra = false;
+    if (segment_profile_) {
+      double qi = 0, si = 0, qi2 = 0, si2 = 0;
+      if (st.pair_start_timing) {
+        const uint64_t p = st.pair_start_timing->push_ns.load(std::memory_order_acquire);
+        const uint64_t a = st.pair_start_timing->start_ns.load(std::memory_order_acquire);
+        const uint64_t b = st.pair_start_timing->end_ns.load(std::memory_order_acquire);
+        qi = a > p ? double(a - p) / 1e6 : 0.0;
+        si = b > a ? double(b - a) / 1e6 : 0.0;
+      }
+      if (timing2) {
+        const uint64_t p = timing2->push_ns.load(std::memory_order_acquire);
+        const uint64_t a = timing2->start_ns.load(std::memory_order_acquire);
+        const uint64_t b = timing2->end_ns.load(std::memory_order_acquire);
+        qi2 = a > p ? double(a - p) / 1e6 : 0.0;
+        si2 = b > a ? double(b - a) / 1e6 : 0.0;
+      }
+      REXLOG_INFO("[gr52-segment] guest={} id={} draws={} src={} dst={} size={}x{} queue_ms={:.2f} "
+                  "submit_ms={:.2f} wait_ms={:.2f} record_ms={:.2f} mode=async-pair",
+                  st.pair_guest, st.pair_segment, st.pair_draws, st.pair_src_name.c_str(),
+                  st.pair_dst_name.c_str(), st.pair_w, st.pair_h, qi, si, remaining_wait, st.pair_record_i_ms);
+      REXLOG_INFO("[gr52-segment] guest={} id={} draws={} src={} dst={} size={}x{} queue_ms={:.2f} "
+                  "submit_ms={:.2f} wait_ms={:.2f} record_ms={:.2f} mode=async-pair-next",
+                  seg.guest, seg.id, seg.draws, (seg.src_name && *seg.src_name) ? seg.src_name : "?",
+                  (seg.dst_name && *seg.dst_name) ? seg.dst_name : "?", seg.width, seg.height, qi2, si2,
+                  wait_next, record_ms);
+      frame_segments_ += 2;
+      frame_wait_ms_ += remaining_wait + wait_next;
+      frame_queue_ms_ += qi + qi2;
+      frame_submit_ms_ += si + si2;
+      frame_record_ms_ += st.pair_record_i_ms + record_ms;
+    }
+    async_budget_.completed++;
+    async_budget_.remaining_wait_ms += remaining_wait;
+    async_budget_.switch_ms += st.pair_switch_ms;
+    if (async_trace_) {
+      REXLOG_INFO("[gr52-async] guest={} segment={} pair={}->{} record_next_ms={:.2f} remaining_wait_ms={:.2f} "
+                  "forced_waits={} hazard={} switch_ms={:.2f} drain_ms=0.00",
+                  st.pair_guest, st.pair_segment, st.pair_segment, st.pair_segment + 1, record_ms, remaining_wait,
+                  st.pair_forced_waits, st.pair_hazard.c_str(), st.pair_switch_ms);
+    }
+    st.pair_start_timing.reset();
+  }
+
+  // Finish any pair still open when the frame ends / readback / cleanup needs a clean synchronous
+  // boundary. Returns false after a fence timeout (device lost path).
+  bool DrainAsyncSegment(const char* why) {
+    auto& st = async_state_[slot_];
+    if (!st.recording_extra && !st.pending) return true;
+    auto steady_ms = [](auto d) { return std::chrono::duration<double, std::milli>(d).count(); };
+    const auto all0 = std::chrono::steady_clock::now();
+    const uint64_t timeout_ns = (boundary_mode_ ? 15ull : 2ull) * 1000000000ull;
+    double waited = 0;
+    if (st.recording_extra) st.extra_list->end();
+    if (st.pending) {
+      const auto w0 = std::chrono::steady_clock::now();
+      const bool done = queue_cmd_->waitForCommandFenceTimeout(st.extra_fence.get(), timeout_ns);
+      waited += steady_ms(std::chrono::steady_clock::now() - w0);
+      if (!done) {
+        REXLOG_ERROR("[gr52-async] drain ({}) extra fence unfinished after {:.1f} ms, device_lost={} last draw: {}",
+                     why, waited, queue_cmd_->isDeviceLost(), Backend::LastDrawInfo());
+        flush_broken_ = true;
+        device_lost_requested_.store(true, std::memory_order_release);
+        st.pending = false;
+        return false;
+      }
+      queue_cmd_->resetCommandFence(st.extra_fence.get());
+      st.pending = false;
+    }
+    if (st.recording_extra) {
+      auto* nfence = fences_[slot_].get();
+      const plume::RenderCommandList* raw = st.extra_list.get();
+      submitter_.Push([this, raw, nfence] {
+        const plume::RenderCommandList* l = raw;
+        queue_cmd_->executeCommandLists(&l, 1, nullptr, 0, nullptr, 0, nfence);
+      });
+      const auto w0 = std::chrono::steady_clock::now();
+      const bool done = queue_cmd_->waitForCommandFenceTimeout(nfence, timeout_ns);
+      waited += steady_ms(std::chrono::steady_clock::now() - w0);
+      if (!done) {
+        REXLOG_ERROR("[gr52-async] drain ({}) extra-list fence unfinished after {:.1f} ms, device_lost={} last draw: {}",
+                     why, waited, queue_cmd_->isDeviceLost(), Backend::LastDrawInfo());
+        flush_broken_ = true;
+        device_lost_requested_.store(true, std::memory_order_release);
+        return false;
+      }
+      queue_cmd_->resetCommandFence(nfence);
+      const auto sw0 = std::chrono::steady_clock::now();
+      active_list_.setTarget(lists_[slot_].get());
+      lists_[slot_]->begin();
+      st.pair_switch_ms += steady_ms(std::chrono::steady_clock::now() - sw0);
+      st.recording_extra = false;
+      if (segment_profile_) {
+        double qi = 0, si = 0;
+        if (st.pair_start_timing) {
+          const uint64_t p = st.pair_start_timing->push_ns.load(std::memory_order_acquire);
+          const uint64_t a = st.pair_start_timing->start_ns.load(std::memory_order_acquire);
+          const uint64_t b = st.pair_start_timing->end_ns.load(std::memory_order_acquire);
+          qi = a > p ? double(a - p) / 1e6 : 0.0;
+          si = b > a ? double(b - a) / 1e6 : 0.0;
+        }
+        REXLOG_INFO("[gr52-segment] guest={} id={} draws={} src={} dst={} size={}x{} queue_ms={:.2f} "
+                    "submit_ms={:.2f} wait_ms={:.2f} record_ms={:.2f} mode=async-drain",
+                    st.pair_guest, st.pair_segment, st.pair_draws, st.pair_src_name.c_str(),
+                    st.pair_dst_name.c_str(), st.pair_w, st.pair_h, qi, si, waited, st.pair_record_i_ms);
+        frame_segments_++;
+        frame_wait_ms_ += waited;
+        frame_queue_ms_ += qi;
+        frame_submit_ms_ += si;
+        frame_record_ms_ += st.pair_record_i_ms;
+      }
+      if (async_trace_) {
+        REXLOG_INFO("[gr52-async] guest={} segment={} pair={}->? record_next_ms=0.00 remaining_wait_ms={:.2f} "
+                    "forced_waits={} hazard={} switch_ms={:.2f} drain_ms={:.2f} reason={}",
+                    st.pair_guest, st.pair_segment, st.pair_segment, waited, st.pair_forced_waits,
+                    st.pair_hazard.c_str(), st.pair_switch_ms, steady_ms(std::chrono::steady_clock::now() - all0), why);
+      }
+      st.pair_start_timing.reset();
+    }
+    gr52_drain_wait_ms_ += waited;
+    async_budget_.drain_ms += waited;
+    return true;
+  }
+
   bool PresentStuck() const {
     if (!present_in_flight_.load(std::memory_order_acquire)) return false;
     const uint64_t start = present_start_ns_.load(std::memory_order_acquire);
@@ -1263,6 +1812,49 @@ class Renderer {
   bool gr52_timing_ = std::getenv("GTAV_GR52_TIMING") != nullptr;
   double gr52_wait_ms_ = 0;
   unsigned gr52_segments_ = 0;
+  // GTAV_GR52_SEGMENT_PROFILE=1: per-segment queue/submit/wait/record timings (logged per segment
+  // and summed per frame). GTAV_GR52_INLINE_SEGMENT_SUBMIT=1: submit intermediate flush segments
+  // directly on the render thread (after draining the Submitter to keep queue order).
+  bool segment_profile_ = std::getenv("GTAV_GR52_SEGMENT_PROFILE") != nullptr;
+  bool inline_segment_submit_ = std::getenv("GTAV_GR52_INLINE_SEGMENT_SUBMIT") != nullptr;
+  std::chrono::steady_clock::time_point segment_last_end_{};
+  uint32_t frame_segments_ = 0;
+  double frame_record_ms_ = 0, frame_wait_ms_ = 0, frame_queue_ms_ = 0, frame_submit_ms_ = 0;
+  // EXP2 async pair state (GTAV_GR52_ASYNC_PAIR): one pair at a time, only on selected resolve
+  // boundaries. extra_list is an independent Plume command list (own command pool); extra_fence
+  // tracks the main list submitted at the start of a pair.
+  struct SegmentTiming {
+    std::atomic<uint64_t> push_ns{0}, start_ns{0}, end_ns{0};
+  };
+  struct AsyncPairState {
+    std::unique_ptr<plume::RenderCommandList> extra_list;
+    std::unique_ptr<plume::RenderCommandFence> extra_fence;
+    bool pending = false;          // main list submitted with extra_fence, not waited yet
+    bool recording_extra = false;  // proxy currently targets extra_list
+    uint64_t pair_guest = 0;
+    uint32_t pair_segment = 0, pair_draws = 0, pair_w = 0, pair_h = 0;
+    std::string pair_src_name, pair_dst_name;
+    double pair_record_i_ms = 0;
+    double pair_switch_ms = 0;
+    double pair_forced_wait_ms = 0;
+    double pair_remaining_wait_ms = 0;
+    uint32_t pair_forced_waits = 0;
+    std::string pair_hazard = "none";
+    std::shared_ptr<SegmentTiming> pair_start_timing;
+  };
+  AsyncPairState async_state_[Backend::kFramesInFlight];
+  bool async_pair_enabled_ = false, async_trace_ = false, async_config_parsed_ = false;
+  uint64_t async_mask_ = 0, async_start_frame_ = 1750, async_end_frame_ = 1950;
+  struct AsyncBudgetStats {
+    uint32_t pairs = 0, completed = 0, forced_waits = 0, descriptor_hazards = 0, buffer_hazards = 0,
+             readback_hazards = 0;
+    double remaining_wait_ms = 0, switch_ms = 0, drain_ms = 0;
+  } async_budget_;
+  uint32_t async_budget_frames_ = 0;
+  ActiveCommandList active_list_;
+  bool async_proxy_active_ = false;
+  bool boundary_mode_ = false;
+  double gr52_drain_wait_ms_ = 0;
   struct FrameBudget {
     unsigned frames = 0, segments = 0;
     double total = 0, gap = 0, retire = 0, setup = 0, draw = 0, resolve = 0;
@@ -1500,19 +2092,37 @@ class Renderer {
     uint32_t front_descriptor = 0;
     gr52_wait_ms_ = 0;
     gr52_segments_ = 0;
+    gr52_drain_wait_ms_ = 0;
     auto record_start = std::chrono::steady_clock::now();
+    segment_last_end_ = record_start;
+    frame_segments_ = 0;
+    frame_record_ms_ = frame_wait_ms_ = frame_queue_ms_ = frame_submit_ms_ = 0;
     // GTAV_NATIVE_NO_BACKEND=1: present only a clear (bisects GPU hangs between the game's frame
     // and the swap chain path).
     static const bool no_backend = std::getenv("GTAV_NATIVE_NO_BACKEND") != nullptr;
-    plume::RenderCommandList* record_list = list_;
     const bool deferred = REXCVAR_GET(gtav_native_record_thread);
+    async_proxy_active_ = async_pair_enabled_ && !deferred;
+    if (async_pair_enabled_ && deferred) {
+      static bool warned_deferred = false;
+      if (!warned_deferred) {
+        warned_deferred = true;
+        REXLOG_WARN("[gr52-async] async pairs disabled with --gtav_native_record_thread=true");
+      }
+    }
+    plume::RenderCommandList* record_list = list_;
     if (deferred) {
       if (!deferred_) deferred_ = std::make_unique<DeferredCommandList>([] { PinToBigCores(); });
       deferred_->Begin(list_);
       record_list = deferred_.get();
+    } else if (async_proxy_active_) {
+      active_list_.setTarget(list_);
+      record_list = &active_list_;
     }
     plume::RenderTexture* front =
         backend_ok_ && !no_backend ? backend_.Execute(frame, record_list, &front_descriptor) : nullptr;
+    if (!deferred && async_proxy_active_) {
+      if (!DrainAsyncSegment("frame-end")) return false;
+    }
     if (deferred) {
       // The replay thread turns the recorded calls into Vulkan commands. A lost Mali job blocks it
       // inside the driver (vkCmdDraw/vkCmdCopy never return), so wait bounded: on a timeout the
@@ -1532,6 +2142,15 @@ class Renderer {
     // into the window waits for a drawable. As one submission, the whole frame waited for the
     // swap chain image (MoltenVK: ~4 ms of GPU idle per frame on the M1).
     auto record_end = std::chrono::steady_clock::now();
+    if (segment_profile_ && frame_segments_) {
+      auto steady_ms = [](auto d) { return std::chrono::duration<double, std::milli>(d).count(); };
+      REXLOG_INFO("[gr52-segment-frame] guest={} segments={} record_total_ms={:.2f} record_between_ms={:.2f} "
+                  "queue_ms={:.2f} submit_ms={:.2f} wait_ms={:.2f}",
+                  frame.index, frame_segments_, steady_ms(record_end - record_start), frame_record_ms_,
+                  frame_queue_ms_, frame_submit_ms_, frame_wait_ms_);
+      frame_segments_ = 0;
+      frame_record_ms_ = frame_wait_ms_ = frame_queue_ms_ = frame_submit_ms_ = 0;
+    }
     if (gpu_timed_[slot]) list_->writeTimestamp(gpu_times_[slot].get(), 1);
     list_->end();
     // The frame is recorded: its guest memory may be reused now. Do this before the swap chain,
@@ -1784,15 +2403,17 @@ class Renderer {
     if (gr52_timing_ && !deferred && backend_ok_ && !no_backend && interval > 0) {
       auto st = backend_.LastStats();
       auto& b = budget_;
+      const double async_draw = st.draw_async_wait_ms;
+      const double async_resolve = st.resolve_async_wait_ms;
       b.total += interval;
       b.gap += ms(wait_start - last_present_);
       b.retire += ms(wait_end - wait_start);
       b.setup += ms(record_start - wait_end);
-      b.draw += st.draw_ms;
-      b.resolve += st.resolve_ms - gr52_wait_ms_;
-      b.fence += gr52_wait_ms_;
+      b.draw += st.draw_ms - async_draw;
+      b.resolve += st.resolve_ms - gr52_wait_ms_ - async_resolve;
+      b.fence += gr52_wait_ms_ + async_draw + async_resolve + gr52_drain_wait_ms_;
       b.segments += gr52_segments_;
-      b.other += ms(record_end - record_start) - st.draw_ms - st.resolve_ms;
+      b.other += ms(record_end - record_start) - st.draw_ms - st.resolve_ms - gr52_drain_wait_ms_;
       b.acquire += ms(acquire_end - main_submit_end);
       b.tail += ms(main_submit_end - record_end) + ms(submit_end - acquire_end);
       if (++b.frames == 30) {
@@ -1804,6 +2425,21 @@ class Renderer {
                     frame.index, b.total / n, b.gap / n, b.retire / n, b.setup / n, b.draw / n,
                     b.resolve / n, b.fence / n, b.other / n, b.acquire / n, b.tail / n);
         b = {};
+      }
+    }
+    if (async_pair_enabled_) {
+      async_budget_frames_++;
+      if (async_budget_frames_ >= 30) {
+        const double n = async_budget_frames_;
+        const double comp = async_budget_.completed ? double(async_budget_.completed) : 1.0;
+        REXLOG_INFO("[gr52-async-budget] guest={} pairs={} completed={} forced_waits={} descriptor_hazards={} "
+                    "buffer_hazards={} readback_hazards={} remaining_wait_ms={:.2f} switch_ms={:.2f} drain_ms={:.2f}",
+                    frame.index, async_budget_.pairs, async_budget_.completed, async_budget_.forced_waits,
+                    async_budget_.descriptor_hazards, async_budget_.buffer_hazards, async_budget_.readback_hazards,
+                    async_budget_.remaining_wait_ms / comp, async_budget_.switch_ms / comp,
+                    async_budget_.drain_ms / n);
+        async_budget_ = {};
+        async_budget_frames_ = 0;
       }
     }
     last_present_ = present_end;
