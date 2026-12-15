@@ -1262,7 +1262,12 @@ class Renderer {
   // Same render thread as Execute. Includes submitter wakeup and queued GPU work.
   bool gr52_timing_ = std::getenv("GTAV_GR52_TIMING") != nullptr;
   double gr52_wait_ms_ = 0;
-  unsigned gr52_segments_ = 0, gr52_frames_ = 0;
+  unsigned gr52_segments_ = 0;
+  struct FrameBudget {
+    unsigned frames = 0, segments = 0;
+    double total = 0, gap = 0, retire = 0, setup = 0, draw = 0, resolve = 0;
+    double fence = 0, other = 0, acquire = 0, tail = 0;
+  } budget_;
   std::atomic<bool> flush_broken_{false};
   std::atomic<uint64_t> present_start_ns_{0}, present_retry_ns_{0};
 
@@ -1493,6 +1498,8 @@ class Renderer {
       readback_restore_.clear();
     }
     uint32_t front_descriptor = 0;
+    gr52_wait_ms_ = 0;
+    gr52_segments_ = 0;
     auto record_start = std::chrono::steady_clock::now();
     // GTAV_NATIVE_NO_BACKEND=1: present only a clear (bisects GPU hangs between the game's frame
     // and the swap chain path).
@@ -1520,12 +1527,6 @@ class Renderer {
         RecreateDevice("stuck replay thread", true);
         return false;  // the frame's list was never completed: drop it and continue with the new device
       }
-    }
-    if (gr52_timing_ && ++gr52_frames_ == 30) {
-      REXLOG_INFO("[gr52-time] guest={} frames=30 splits/frame={:.1f} fence_ms/frame={:.2f}",
-                  frame.index, gr52_segments_ / 30.0, gr52_wait_ms_ / 30.0);
-      gr52_frames_ = gr52_segments_ = 0;
-      gr52_wait_ms_ = 0;
     }
     // The frame's rendering goes to the GPU now, in a command buffer of its own; only the copy
     // into the window waits for a drawable. As one submission, the whole frame waited for the
@@ -1778,6 +1779,33 @@ class Renderer {
     constexpr double kHitchMs = 25.0;
 #endif
     double interval = last_present_.time_since_epoch().count() ? ms(present_end - last_present_) : 0;
+    // Direct recording only. Partition the submission interval once. In
+    // direct/direct-fast the segment fence waits are nested in Resolve.
+    if (gr52_timing_ && !deferred && backend_ok_ && !no_backend && interval > 0) {
+      auto st = backend_.LastStats();
+      auto& b = budget_;
+      b.total += interval;
+      b.gap += ms(wait_start - last_present_);
+      b.retire += ms(wait_end - wait_start);
+      b.setup += ms(record_start - wait_end);
+      b.draw += st.draw_ms;
+      b.resolve += st.resolve_ms - gr52_wait_ms_;
+      b.fence += gr52_wait_ms_;
+      b.segments += gr52_segments_;
+      b.other += ms(record_end - record_start) - st.draw_ms - st.resolve_ms;
+      b.acquire += ms(acquire_end - main_submit_end);
+      b.tail += ms(main_submit_end - record_end) + ms(submit_end - acquire_end);
+      if (++b.frames == 30) {
+        const double n = b.frames;
+        REXLOG_INFO("[gr52-time] guest={} frames=30 splits/frame={:.1f} fence_ms/frame={:.2f}",
+                    frame.index, b.segments / n, b.fence / n);
+        REXLOG_INFO("[gr52-budget] guest={} ms/frame total={:.2f} gap={:.2f} retire={:.2f} setup={:.2f} "
+                    "draw={:.2f} resolve_no_fence={:.2f} fence={:.2f} other_record={:.2f} acquire={:.2f} tail={:.2f}",
+                    frame.index, b.total / n, b.gap / n, b.retire / n, b.setup / n, b.draw / n,
+                    b.resolve / n, b.fence / n, b.other / n, b.acquire / n, b.tail / n);
+        b = {};
+      }
+    }
     last_present_ = present_end;
     if (backend_ok_) MaybeSavePipelineCache(backend_.LastStats().pipelines_created);
     if (interval > kHitchMs && backend_ok_) {

@@ -437,3 +437,26 @@ frames across runs using FPS, [gr52-scene] and the 30-frame mean fence
 wait and split count. Wait time includes queued work and submitter delays.
 It overlaps existing resolve timing and does not measure recoverable
 synchronization overhead alone. The final frame fence is excluded.
+
+### Frame budget for visible direct runs
+
+Rebuild gtav_fast and run direct-fast with the window visible. Keep the
+game log for three consecutive [gr52-budget] samples in the world. The
+runner already exports GTAV_GR52_TIMING. Each sample covers 30 intervals
+between render-thread submissions. Check for presentation stalls before
+comparing windows. The first interval is omitted.
+
+The following wall times in ms/frame sum to total within rounding.
+
+- gap covers time from the previous submission through entry into slot
+  retirement, including producer delays, pacing and any skipped frames.
+- retire covers Retire(slot), and setup covers preparation before recording.
+- draw includes guest draw handling, cache work and driver calls.
+- resolve_no_fence excludes intermediate fence waits. fence matches the
+  same window in [gr52-time]. Keep per-draw flush diagnostics off.
+- other_record covers remaining recording work, including clears.
+- acquire covers swapchain acquisition. tail covers submission and final
+  display preparation outside acquisition.
+
+These intervals measure the render thread. GPU work overlaps CPU work.
+Do not add hitch counters, cache misses or GPU timestamps to this total.
