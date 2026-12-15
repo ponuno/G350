@@ -175,7 +175,7 @@ setsid ./gtav_fast_candidate --game_data_root=$BASE/data/game --update_data_root
 P=$!
 echo "pid=$P"
 if [ -n "$direct" ]; then
-  # Only manage this launch. Never change ES's fullscreen state.
+  # Arch-R can miss the Wayland window when the launch PID is part of the selector.
   restore_game() {
     if swaymsg -rt get_workspaces | tr -d '[:space:]' | sed 's/},{/}\\n{/g' |
         grep -F '"name":"gr52-game"' | grep -q '"focused":true'; then
@@ -188,16 +188,16 @@ if [ -n "$direct" ]; then
   }
   trap restore_game EXIT
   trap 'kill -TERM "$P" 2>/dev/null || :; wait "$P" || :; exit 130' INT TERM HUP
-  match="[pid=$P app_id=\"^gtav_fast_candidate$\" title=\"^GTA V$\"]"
+  match="[app_id=\"^gtav_fast_candidate$\" title=\"^GTA V$\"]"
   n=0
   while kill -0 "$P" 2>/dev/null; do
     if swaymsg "$match move container to workspace gr52-game" >/dev/null 2>&1; then
       swaymsg workspace gr52-game && swaymsg "$match focus, fullscreen enable" ||
-        echo "Check Sway focus for PID $P" >&2
+        echo "Check Sway focus for GTA V" >&2
       break
     fi
     n=$((n+1))
-    if [ "$n" -ge 90 ]; then echo "Window not found for PID $P; inspect swaymsg -t get_tree" >&2; break; fi
+    if [ "$n" -ge 90 ]; then echo "GTA V window not found; inspect swaymsg -t get_tree" >&2; break; fi
     sleep 1
   done
   wait "$P"
