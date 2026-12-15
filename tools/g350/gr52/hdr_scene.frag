@@ -33,6 +33,16 @@ void main() {
         return;
     }
     vec3 hdr = decode7e3(texelFetch(images[slot], ivec2(gl_FragCoord.xy), 0).rgb);
+#ifdef GR52_DETAIL
+    // Draw 881 binds the two halves of the base color (08/11) at s2.
+    // Approximate ambient light where the HDR result is nearly uniform.
+    uint base = pc.fetches.imageIndex[2];
+    if (base >= 4u && base < 64u) {
+        vec3 rgb = texelFetch(images[base], ivec2(gl_FragCoord.xy), 0).rgb;
+        float weight = 1.0 - smoothstep(0.12, 0.65, max(hdr.r, max(hdr.g, hdr.b)));
+        hdr += weight * (0.95 * rgb * rgb - 0.8 * min(hdr, vec3(0.10)));
+    }
+#endif
     // Diagnostic fixed exposure with highlight roll-off and display gamma.
     vec3 exposed = 1.6 * hdr;
     color = vec4(pow(exposed / (1.0 + exposed), vec3(1.0 / 2.2)), 1.0);

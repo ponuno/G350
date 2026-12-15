@@ -379,3 +379,19 @@ and discards fragments of ps_1A4A7DB0275E9875 across the run. Check pairs
 37, 39, 40 and 61 against hdr-final. Other effects may disappear too.
 Use the same capture directory and stop the process after capture.
 Rebuild skip_772.frag with the same glslang options as hdr_scene.frag.
+
+## Base color detail probe
+
+Place hdr_detail.spv and the updated runner beside skip_772.spv from PR 13.
+Run `sh run_gr52_evicttest.sh boundary-hdr-detail` and archive the same
+gr52_local_depth directory after capture. Compare the floor, lettering,
+counter and character edges with hdr-early. At frame 1856 draw 881,
+s2 maps to slot 30 (pairs 08/11), while s9 maps to a smaller surface at
+the same guest address. The probe mixes the s2 base color into dim HDR
+pixels as an approximation. Expect possible incorrect lighting or ghosting
+if the binding or alignment changes. The stock postprocessing remains bypassed.
+
+```sh
+glslangValidator -V --target-env vulkan1.1 -Os -DGR52_DETAIL -o hdr_detail.spv hdr_scene.frag
+spirv-val --target-env vulkan1.1 hdr_detail.spv
+```
