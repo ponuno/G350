@@ -6,6 +6,49 @@ guest frame 1402. Frame 1403 completed 13 shader draws before the crash.
 The backend counter increments at entry to Execute, whereas rtrace uses the
 guest frame index. In this run backend 1404 corresponds to guest 1403.
 
+## Locate the first black surface on 100c9ed
+
+Cache, depth and batch variants all reached 1856 with a similar small
+lower-left fragment. The cache run still deferred hundreds of lookups.
+Use one boundary-strip run with the original spirv_bda. In WSL, from
+the repository root, update the vendored Plume source before building.
+
+```sh
+cp patches/plume/plume_vulkan.cpp thirdparty/plume/plume_vulkan.cpp
+cmake --build build-g350 --target gtav_fast -j 12
+```
+
+Deploy the candidate and runner together. On the board run
+`sh run_gr52_evicttest.sh boundary-strip`. This uses the original boundary
+settings, including the 32-slot reserve and skipped depth resolves. The
+first eligible frame at or after 1856 gets a matching offscreen shot and a
+strip. Wait for the [gr52-strip] line and the screenshot file to finish.
+Under /storage/roms/gtav/runtime_candidate27/logs collect these files.
+
+- gr52_strip/frame_1856/index.txt
+- gr52_strip/frame_1856/pairs.ppm
+- shots/native_001856.ppm (unless GTAV_NATIVE_SHOT_DIR overrides it)
+
+Use the actual guest frame from the log if 1856 was skipped. Copy results
+before another run as a repeated frame number reuses its filenames.
+
+Each 320x90 row shows two 160x90 previews of entire surfaces just after a
+resolve and before its clear. Source is on the left, destination on the
+right. Check the guest rectangle and offset for partial copies. Follow
+front=true entries and the final live/held selection. A held frame can
+differ from the latest live resolve. An intermediate surface may contain
+normals, masks, or exposure data rather than a recognizable scene.
+
+The probe uses texture-to-buffer copies, one reusable 8 MiB readback
+allocation, and existing boundary waits. It adds barriers and CPU work on
+one frame. Up to 96 pairs are kept. Depth, multisampled sources, in-pass
+copies and nonzero mip/face indices are excluded. Check the index for
+oversize, busy or unsupported pairs. Counts are nearest-neighbour samples
+out of 14400 per side. nz excludes alpha, bad marks invalid RGB in magenta,
+peak is the largest absolute RGB component. Previews clamp magnitudes to
+one, so dark HDR data can look black even when nz is positive. No depth
+or alpha conclusions can be drawn from the strip alone.
+
 ## Verify shader bounds before testing
 
 On 06cb2be, PSResolve declared 64 sampled images while the backend allocated

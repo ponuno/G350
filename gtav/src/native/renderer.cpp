@@ -1554,7 +1554,8 @@ class Renderer {
       // Offscreen capture (GTAV_NATIVE_OFFSCREEN_CAPTURE): no swap chain image, but the frame can
       // still be finished so a screenshot is possible. Without resolves there is no front buffer,
       // so the blit samples the last colour target the frame rendered into.
-      bool offscreen_shot = WantShot(frame.index);
+      bool offscreen_shot = WantShot(frame.index) ||
+          (backend_ok_ && backend_.Dumping() && std::getenv("GTAV_GR52_STRIP"));
       uint32_t shot_desc = front_descriptor;
       if (offscreen_shot && !front) backend_.LastColorTarget(list_, &shot_desc);
       if (offscreen_shot)
@@ -1597,24 +1598,17 @@ class Renderer {
         queue_cmd_->executeCommandLists(&l, 1, nullptr, 0, nullptr, 0, fence);
       });
       in_flight_[slot] = true;
-      // A dump frame's readback must be written here: the normal path does it in Present after the
-      // acquire, which the offscreen capture path never reaches (that is why frame dumps only ever
-      // produced their texture .bin files and no PPMs).
-      if (backend_ok_ && backend_.Dumping()) {
+      // A resolve strip and its screenshot share one submission. Wait only
+      // once and never map readback memory after a failed fence wait.
+      const bool dump = backend_ok_ && backend_.Dumping();
+      if (dump || (offscreen_shot && shot_desc)) {
         if (queue_cmd_->waitForCommandFenceTimeout(fences_[slot].get(), 5000000000ull)) {
           queue_cmd_->resetCommandFence(fences_[slot].get());
-          in_flight_[slot] = false;  // the fence was consumed by the wait above
-        }
-        backend_.WriteDump();
-      }
-      if (offscreen_shot && shot_desc) {
-        // Synchronous: screenshots are rare (every GTAV_SHOT_SECS) and need the fence before the
-        // readback buffer can be mapped.
-        if (queue_cmd_->waitForCommandFenceTimeout(fences_[slot].get(), 5000000000ull)) {
-          WriteShot(frame.index, ab_slot_phase_[slot]);
-          queue_cmd_->resetCommandFence(fences_[slot].get());
-          in_flight_[slot] = false;  // the fence was consumed by the wait above
+          in_flight_[slot] = false;
+          if (dump) backend_.WriteDump();
+          if (offscreen_shot && shot_desc) WriteShot(frame.index, ab_slot_phase_[slot]);
         } else {
+          REXLOG_ERROR("[native] offscreen readback fence timed out, skipping capture");
           device_lost_requested_.store(true, std::memory_order_release);
         }
       }

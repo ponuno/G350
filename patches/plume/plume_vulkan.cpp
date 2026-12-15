@@ -933,6 +933,7 @@ namespace plume {
         }
 
         if (res != VK_SUCCESS) {
+            this->desc.size = 0;  // getSize() must not advertise an allocation that failed.
             fprintf(stderr, "vmaCreateBuffer failed with error code 0x%X.\n", res);
             return;
         }
@@ -950,6 +951,15 @@ namespace plume {
         if (res != VK_SUCCESS) {
             fprintf(stderr, "vmaMapMemory failed with error code 0x%X.\n", res);
             return nullptr;
+        }
+
+        // A fence completes device writes but mapping alone does not invalidate
+        // a non-coherent host cache. VMA skips this on coherent allocations.
+        if (desc.heapType == RenderHeapType::READBACK) {
+            VkResult invalidate = vmaInvalidateAllocation(device->allocator, allocation, 0, VK_WHOLE_SIZE);
+            if (invalidate != VK_SUCCESS) {
+                fprintf(stderr, "vmaInvalidateAllocation failed: %d\n", int(invalidate));
+            }
         }
 
         return data;

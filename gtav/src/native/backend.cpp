@@ -7803,6 +7803,145 @@ struct Backend::Impl {
     return true;
   }
 
+  // One slot, consumed only after a successful prefix fence or the frame fence.
+  // Read back both attachments after the copy and before any resolve clear.
+  struct StripImage {
+    RenderFormat format;
+    uint32_t w, h, stride;
+    uint64_t offset;
+    uint64_t Size() const { return uint64_t(w) * h * stride; }
+  };
+  struct ResolveStrip {
+    static constexpr uint32_t W = 160, H = 90;
+    static constexpr uint64_t Capacity = 8ull << 20;
+    bool active = false, taken = false, pending = false;
+    std::unique_ptr<RenderBuffer> buffer;
+    StripImage pair[2]{};
+    std::string dir, index, label;
+    std::vector<uint8_t> rgb;
+    uint32_t count = 0;
+  } strip;
+
+  void BeginStrip(uint64_t guest) {
+    strip.active = false;
+    if (!resolve_boundary || strip.taken || dumping || guest < 1856 ||
+        !std::getenv("GTAV_GR52_STRIP")) return;
+    strip.taken = true;
+    strip.dir = LogPath(fmt::format("gr52_strip/frame_{}", guest));
+    std::error_code ec;
+    std::filesystem::create_directories(strip.dir, ec);
+    if (!ec) strip.buffer = device->createBuffer(RenderBufferDesc::ReadbackBuffer(ResolveStrip::Capacity));
+    if (!strip.buffer || strip.buffer->getSize() < ResolveStrip::Capacity) {
+      REXLOG_WARN("[gr52-strip] cannot create output directory or readback buffer");
+      return;
+    }
+    strip.active = true;
+    strip.index = fmt::format("guest={} left=source right=destination, 90 rows per pair, whole surfaces\n", guest);
+  }
+
+  void QueueStrip(RenderCommandList* list, RenderTarget& src, ResolvedTexture& dst, const std::string& label) {
+    if (strip.pending || strip.count >= 96) {
+      strip.index += label + " skipped: busy or limit\n";
+      return;
+    }
+    auto& a = strip.pair[0];
+    auto& b = strip.pair[1];
+    a = {src.format, Sz(src.width, src.scale), Sz(src.height, src.scale), BytesPerTexel(src.format), 0};
+    b = {dst.format, Sz(dst.width, dst.scale), Sz(dst.height, dst.scale), BytesPerTexel(dst.format),
+         (a.Size() + 255) & ~255ull};
+    if (!a.Size() || !b.Size() || b.offset + b.Size() > ResolveStrip::Capacity) {
+      strip.index += label + " skipped: unsupported format or size\n";
+      return;
+    }
+    auto copy = [&](RenderTexture* tex, const StripImage& image) {
+      const auto previous = layouts.at(tex);
+      Transition(list, tex, RenderTextureLayout::COPY_SOURCE);
+      RenderBox box(0, 0, int32_t(image.w), int32_t(image.h), 0, 1);
+      list->copyTextureRegion(RenderTextureCopyLocation::PlacedFootprint(strip.buffer.get(), image.format,
+                                  image.w, image.h, 1, image.w, image.offset),
+                              RenderTextureCopyLocation::Subresource(tex), 0, 0, 0, &box);
+      Transition(list, tex, previous);
+    };
+    copy(src.texture.get(), a);
+    copy(dst.texture.get(), b);
+    strip.pending = true;
+    strip.label = label;
+  }
+
+  // Nearest-neighbour previews. Count nonzero RGB samples independently of
+  // alpha and before clamping. Show negative values by magnitude, NaN/Inf in pink.
+  void ReadStripPair() {
+    if (!strip.pending) return;
+    strip.pending = false;
+    strip.index += fmt::format("pair={:02} {}", strip.count, strip.label);
+    const auto* data = static_cast<const uint8_t*>(strip.buffer->map());
+    if (!data) {
+      strip.index += " map failed\n";
+      return;
+    }
+    constexpr uint32_t w = ResolveStrip::W, h = ResolveStrip::H;
+    const size_t start = strip.rgb.size();
+    strip.rgb.resize(start + 2 * w * h * 3);
+    for (unsigned side = 0; side < 2; ++side) {
+      const auto& im = strip.pair[side];
+      unsigned nz = 0, bad = 0;
+      float peak = 0;
+      for (uint32_t y = 0; y < h; ++y) {
+        const uint32_t sy = (2 * y + 1) * im.h / (2 * h);
+        for (uint32_t x = 0; x < w; ++x) {
+          const uint32_t sx = (2 * x + 1) * im.w / (2 * w);
+          const auto* p = data + im.offset + (sy * im.w + sx) * im.stride;
+          float c[4]{};
+          unsigned n = ReadHostElement(im.format, p, c);
+          if (im.format == RenderFormat::R16_FLOAT || im.format == RenderFormat::R16_UNORM) {
+            uint16_t u;
+            std::memcpy(&u, p, 2);
+            c[0] = im.format == RenderFormat::R16_FLOAT ? HalfToFloat(u) : float(u) / 65535;
+            n = 1;
+          } else if (im.format == RenderFormat::R8_UNORM || im.format == RenderFormat::R8G8_UNORM) {
+            n = im.stride;
+            for (unsigned k = 0; k < n; ++k) c[k] = float(p[k]) / 255;
+          }
+          if (n == 1) c[1] = c[2] = c[0];
+          if (im.format == RenderFormat::B8G8R8A8_UNORM) std::swap(c[0], c[2]);
+          auto* rgb = strip.rgb.data() + start + 3 * (y * 2 * w + side * w + x);
+          if (!n || !std::isfinite(c[0]) || !std::isfinite(c[1]) || !std::isfinite(c[2])) {
+            ++bad;
+            rgb[0] = rgb[2] = 255;
+            continue;
+          }
+          nz += c[0] != 0 || c[1] != 0 || c[2] != 0;
+          for (unsigned k = 0; k < 3; ++k) {
+            peak = std::max(peak, std::abs(c[k]));
+            rgb[k] = uint8_t(255 * std::min(1.0f, std::abs(c[k])) + 0.5f);
+          }
+        }
+      }
+      strip.index += fmt::format(" {}={}x{}:fmt{} nz={} bad={} peak={:.5g}", side ? "dst" : "src",
+                                 im.w, im.h, uint32_t(im.format), nz, bad, peak);
+    }
+    strip.buffer->unmap();
+    strip.index += "\n";
+    ++strip.count;
+  }
+
+  void FinishStrip() {
+    ReadStripPair();
+    strip.active = false;
+    auto save = [&](const char* name, const void* data, size_t size, bool ppm = false) {
+      FILE* fp = std::fopen((strip.dir + name).c_str(), "wb");
+      if (!fp) return false;
+      if (ppm) std::fprintf(fp, "P6\n%u %u\n255\n", 2 * ResolveStrip::W, strip.count * ResolveStrip::H);
+      const bool ok = std::fwrite(data, 1, size, fp) == size;
+      return std::fclose(fp) == 0 && ok;
+    };
+    const bool index_ok = save("/index.txt", strip.index.data(), strip.index.size());
+    const bool ppm_ok = strip.count && save("/pairs.ppm", strip.rgb.data(), strip.rgb.size(), true);
+    REXLOG_INFO("[gr52-strip] pairs={} index_ok={} ppm_ok={} dir={}", strip.count, index_ok, ppm_ok, strip.dir);
+    strip.buffer.reset();
+    std::vector<uint8_t>().swap(strip.rgb);
+  }
+
   void Resolve(RenderCommandList* list, const FramePacket& f, const ResolveCommand& rc) {
     // Isolation diagnostic: skip every resolve (see GTAV_NATIVE_SKIP_ALL_DRAWS).
     static const bool skip_all_resolves = std::getenv("GTAV_NATIVE_SKIP_ALL_RESOLVES") != nullptr;
@@ -8063,6 +8202,7 @@ struct Backend::Impl {
         flush_list(list);
         bound_fb = nullptr;
         InvalidateDrawState();
+        if (strip.pending) ReadStripPair();
         ++scene.splits;
         scene.last_draw_count = draws_this_frame;
         rtrace("prefix-restarted");
@@ -8195,6 +8335,12 @@ struct Backend::Impl {
     }
     if (!in_pass) Transition(list, dst.texture.get(), RenderTextureLayout::SHADER_READ);
     rtrace("post-branch");
+    if (strip.active && !depth_resolve && !in_pass && !src->msaa && !rc.dest_level && !rc.dest_face) {
+      QueueStrip(list, *src, dst, fmt::format(
+          "draws={} rt={} edram={:03X} slot={} -> {:08X} slot={} front={} rect={},{}-{},{} at={},{}",
+          draws_this_frame, source, uint32_t(regs::Color(r, int(source)).base), src->descriptor, base,
+          dst.descriptor, rc.dest_texture == f.front_buffer, x1, y1, x2, y2, px, py));
+    }
     if (writeback_resolves && !depth_resolve) QueueWriteback(list, dst, base);
     if (dumping) {
       dump_log += fmt::format("resolve #{} target {} flags={:X} src={} -> {:08X} L{} F{} {}x{} rect={}:{},{}-{},{} point={}:{},{} "
@@ -8388,6 +8534,7 @@ RenderTexture* Backend::Execute(const FramePacket& f, RenderCommandList* list, u
   s.per_draw_budget = std::max(0, REXCVAR_GET(gtav_native_dump_rt_count));
   s.rt_draws_seen = 0;
   s.dumping = requested || (dump_at > 0 && f.index >= uint64_t(dump_at) && s.dump_frame == 0);
+  s.BeginStrip(f.index);
   if (s.dumping) {
     s.dump_frame = f.index;
     REXLOG_INFO("[native] frame dump: dumping frame {} (dump_rt {:X}, any {}, draws so far {})",
@@ -8706,7 +8853,12 @@ RenderTexture* Backend::Execute(const FramePacket& f, RenderCommandList* list, u
       uint32_t none[6] = {};
       s.DumpTexture(list, r->descriptor, uint32_t(r->format), r->width, r->height, 0xFFFF0000, 0xF0F0F0, none);
     }
-    if (RenderTexture* held = s.HoldFront(list, *r, lost, front_descriptor)) return held;
+    RenderTexture* held = s.HoldFront(list, *r, lost, front_descriptor);
+    if (s.strip.active)
+      s.strip.index += fmt::format("front={:08X} live_slot={} lost={} held={} shot_slot={}\n",
+                                   front_base, r->descriptor, lost, held != nullptr,
+                                   held ? *front_descriptor : r->descriptor);
+    if (held) return held;
     *front_descriptor = r->descriptor;
     return r->texture.get();
   }
@@ -8732,7 +8884,7 @@ void Backend::BeginFrame(uint32_t slot) {
 
 void Backend::EndFrame(uint32_t slot) { impl_->SwapFrameState(impl_->parked[slot]); }
 
-bool Backend::Dumping() const { return impl_->dumping; }
+bool Backend::Dumping() const { return impl_->dumping || impl_->strip.active; }
 
 void Backend::RequestDump() { impl_->dump_request = true; }
 
@@ -8902,6 +9054,7 @@ void Backend::Blit(RenderCommandList* list, uint32_t descriptor, RenderFormat ta
 
 void Backend::WriteDump() {
   auto& s = *impl_;
+  if (s.strip.active) s.FinishStrip();
   if (!s.dumping) return;
   s.dumping = false;
   std::string dir = LogPath(fmt::format("native_dump/frame_{}", s.dump_frame));
