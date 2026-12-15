@@ -500,3 +500,18 @@ The chained field in [gr52-scene] counts omitted submissions due to
 this new rule. Check total time and retire alongside fence and draw.
 Keep the log and stderr if the original Mali draw crash returns.
 Use direct-bulk to disable the experiment without rebuilding.
+
+### Reuse compact descriptor sets after frame completion
+
+Rebuild gtav_fast with the PR 19 Plume files and deploy the updated runner.
+Run `sh run_gr52_evicttest.sh direct-pool` to add GTAV_GR52_POOL_SETS to
+direct-chain. Each frame slot retains up to 512 compact sets, including
+their Vulkan layouts and pools. Excess allocations use normal retirement.
+Only FrameComplete resets the cursor. Every checkout rewrites all 256
+entries. The pool retains its high-water allocation until backend shutdown.
+
+On visible world frames compare [gr52-sets] reused (checkouts from previous
+frames), pooled (retained capacity), sets and compact_ms. Compare total,
+draw, retire, fence and available RAM with direct-chain. Check for stale
+textures, especially across scene changes. Switch back to direct-chain
+to disable reuse. Keep startup failures separate from world measurements.

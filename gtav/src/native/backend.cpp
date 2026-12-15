@@ -3184,6 +3184,40 @@ struct Backend::Impl {
     local_misses = 0;
   }
 
+  // Only compact guest sets have this layout. A slot may reuse its storage
+  // after FrameComplete, never after a mid-frame segment fence. Every checkout
+  // is fully rewritten before binding; no prior image contents are trusted.
+  struct CompactPool {
+    OldSets sets;
+    uint32_t used = 0;
+  };
+  CompactPool compact_pools[Backend::kFramesInFlight];
+  bool pool_sets = false;
+  uint32_t reused_sets = 0;
+
+  RenderDescriptorSet* AcquireCompactSet() {
+    auto& pool = compact_pools[slot];
+    if (pool_sets && pool.used < pool.sets.size()) {
+      ++reused_sets;
+      return pool.sets[pool.used++].get();
+    }
+    RenderDescriptorSetBuilder builder;
+    builder.begin();
+    builder.addTexture(0, kTextureDescriptors);
+    builder.end();
+    auto set = builder.create(device);
+    if (!set) return nullptr;
+    auto* out = set.get();
+    // Bound retention even if a later scene needs thousands of sets.
+    if (pool_sets && pool.sets.size() < 512) {
+      pool.sets.push_back(std::move(set));
+      ++pool.used;
+    } else {
+      old_sets.push_back(std::move(set));
+    }
+    return out;
+  }
+
   // sc[0..95] has one 2D, volume and cube index per fetch. At most one
   // dimension per fetch is non-null, so 32 images plus 4 reserved slots fit.
   // Never rewrite the fetch cache or the native heap. Only the upload copy
@@ -3208,11 +3242,7 @@ struct Backend::Impl {
         source[next] = id;
         compact_index[id] = next++;
       }
-      RenderDescriptorSetBuilder builder;
-      builder.begin();
-      builder.addTexture(0, kTextureDescriptors);
-      builder.end();
-      auto set = builder.create(device);
+      auto* set = AcquireCompactSet();
       if (!set) return nullptr;
       // Fixed layout, no PARTIALLY_BOUND. Initialize even the unused tail.
       bool written = false;
@@ -3229,8 +3259,7 @@ struct Backend::Impl {
           set->setTexture(i, b.texture, b.layout, b.view);
         }
       }
-      compact_set = set.get();
-      old_sets.push_back(std::move(set));
+      compact_set = set;
       ++compact_sets;
     }
     for (unsigned i = 0; i < 96; ++i) sc[i] = compact_index[sc[i]];
@@ -3393,6 +3422,7 @@ struct Backend::Impl {
   bool Init(RenderDevice* dev) {
     device = dev;
     bulk_sets = std::getenv("GTAV_GR52_BULK_SETS") != nullptr;
+    pool_sets = bulk_sets && std::getenv("GTAV_GR52_POOL_SETS") != nullptr;
     profile_sets = std::getenv("GTAV_GR52_TIMING") != nullptr;
     local_textures = std::getenv("GTAV_GR52_LOCAL_TEXTURES") != nullptr;
     guest64 = local_textures || std::getenv("GTAV_GR52_GUEST64") != nullptr;
@@ -8607,6 +8637,7 @@ RenderTexture* Backend::Execute(const FramePacket& f, RenderCommandList* list, u
   s.draws_this_frame = 0;
   s.scene = {};
   s.previous_vs = s.previous_ps = 0;
+  s.reused_sets = 0;
   s.bulk_writes = 0;
   s.compact_ms = 0;
   s.high_draws = s.compact_sets = s.max_guest_slot = 0;
@@ -8823,8 +8854,9 @@ RenderTexture* Backend::Execute(const FramePacket& f, RenderCommandList* list, u
                                    s.stat_textures, s.scene.deferred, s.AvailableDescriptors());
     REXLOG_INFO("[gr52-local] {}", stats);
     if (s.profile_sets)
-      REXLOG_INFO("[gr52-sets] guest={} sets={} bulk={} compact_ms={:.2f} draw_ms={:.2f}",
-                  f.index, s.compact_sets, s.bulk_writes, s.compact_ms, s.t_draw);
+      REXLOG_INFO("[gr52-sets] guest={} sets={} bulk={} compact_ms={:.2f} draw_ms={:.2f} reused={} pooled={}",
+                  f.index, s.compact_sets, s.bulk_writes, s.compact_ms, s.t_draw,
+                  s.reused_sets, s.compact_pools[s.slot].sets.size());
     if (s.strip.active) s.strip.index += stats + "\n";
   }
   if (s.resolve_boundary && f.index % 30 == 0) {
@@ -9149,6 +9181,7 @@ void Backend::FrameComplete(uint32_t slot) {
     if (d >= kFirstTextureDescriptor) impl_->free_descriptors.push_back(d);
   pending.clear();
   // Views and framebuffers reference their textures: release them first.
+  impl_->compact_pools[slot].used = 0;
   p.old_sets.clear();
   if ((impl_->trace_sets || impl_->snapshot_sets) && (!p.dead_views.empty() || !p.dead_textures.empty())) {
     // Check current bindings only. Historical snapshots have just been released.

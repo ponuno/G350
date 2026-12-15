@@ -4,9 +4,9 @@
 # Choose one experiment per process. Presence flags must be unset, even "0" enables them.
 mode=${1:-control}
 direct=
-unset GTAV_GR52_BULK_SETS GTAV_GR52_CHAIN
+unset GTAV_GR52_BULK_SETS GTAV_GR52_CHAIN GTAV_GR52_POOL_SETS
 case "$mode" in
-  direct|direct-fast|direct-bulk|direct-chain) direct=$mode; mode=boundary-hdr-detail ;;
+  direct|direct-fast|direct-bulk|direct-chain|direct-pool) direct=$mode; mode=boundary-hdr-detail ;;
 esac
 unset GTAV_GR52_LOCAL_TEXTURES GTAV_GR52_STRIP_SHOT_DIR PLUME_GR52_ONE_VIEWPORT GTAV_GR52_STRIP GTAV_GR52_SCENE_CACHE GTAV_GR52_BATCH_RESOLVES
 unset GTAV_GR52_SERIAL_DRAW GTAV_GR52_SNAPSHOT_SETS GTAV_GR52_SPLIT_PITCH GTAV_GR52_TRANSFER GTAV_GR52_SINGLE_RESOLVE
@@ -33,7 +33,7 @@ case "$mode" in
   serial) export GTAV_GR52_SERIAL_DRAW=1 ;;
   snapshot) export GTAV_GR52_SNAPSHOT_SETS=1 ;;
   both) export GTAV_GR52_SERIAL_DRAW=1 GTAV_GR52_SNAPSHOT_SETS=1 ;;
-  *) echo "Usage: $0 [direct|direct-fast|direct-bulk|direct-chain|control|guest64|boundary|boundary-mrt|boundary-mrt-depth|boundary-local|boundary-local-depth|boundary-size|boundary-hdr|boundary-hdr-final|boundary-hdr-early|boundary-hdr-detail|boundary-strip|boundary-strip64|boundary-strip-vp|boundary-cache|boundary-depth|boundary-batch|guest64-boundary|single|single-transfer|pitch|transfer|snapshot|serial|both]" >&2; exit 2 ;;
+  *) echo "Usage: $0 [direct|direct-fast|direct-bulk|direct-chain|direct-pool|control|guest64|boundary|boundary-mrt|boundary-mrt-depth|boundary-local|boundary-local-depth|boundary-size|boundary-hdr|boundary-hdr-final|boundary-hdr-early|boundary-hdr-detail|boundary-strip|boundary-strip64|boundary-strip-vp|boundary-cache|boundary-depth|boundary-batch|guest64-boundary|single|single-transfer|pitch|transfer|snapshot|serial|both]" >&2; exit 2 ;;
 esac
 BASE=/storage/roms/gtav
 CAND=$BASE/runtime_candidate27
@@ -142,11 +142,12 @@ if [ -n "$direct" ]; then
   unset GTAV_RESOLVE_TRACE GTAV_SHADER_TRACE GTAV_NATIVE_SHOT_DIR GTAV_TRACE_DRAWS
   export GTAV_GR52_TIMING=1
   case "$direct" in
-    direct-fast|direct-bulk|direct-chain)
+    direct-fast|direct-bulk|direct-chain|direct-pool)
       export GTAV_GR52_BATCH_RESOLVES=1 GTAV_GR52_TRANSFER=1 ;;
   esac
-  case "$direct" in direct-bulk|direct-chain) export GTAV_GR52_BULK_SETS=1 ;; esac
-  if [ "$direct" = direct-chain ]; then export GTAV_GR52_CHAIN=1; fi
+  case "$direct" in direct-bulk|direct-chain|direct-pool) export GTAV_GR52_BULK_SETS=1 ;; esac
+  case "$direct" in direct-chain|direct-pool) export GTAV_GR52_CHAIN=1 ;; esac
+  if [ "$direct" = direct-pool ]; then export GTAV_GR52_POOL_SETS=1; fi
   export SWAYSOCK=${SWAYSOCK:-$XDG_RUNTIME_DIR/sway-ipc.0.sock}
   if [ ! -S "$SWAYSOCK" ]; then
     for sock in "$XDG_RUNTIME_DIR"/sway-ipc.*.sock; do
