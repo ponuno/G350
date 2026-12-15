@@ -3,13 +3,14 @@
 # Trace resolves with eviction enabled and 32 slots reserved for render surfaces.
 # Choose one experiment per process. Presence flags must be unset, even "0" enables them.
 mode=${1:-control}
-unset GTAV_GR52_SCENE_CACHE GTAV_GR52_BATCH_RESOLVES
+unset GTAV_GR52_STRIP GTAV_GR52_SCENE_CACHE GTAV_GR52_BATCH_RESOLVES
 unset GTAV_GR52_SERIAL_DRAW GTAV_GR52_SNAPSHOT_SETS GTAV_GR52_SPLIT_PITCH GTAV_GR52_TRANSFER GTAV_GR52_SINGLE_RESOLVE
 unset GTAV_GR52_GUEST64 GTAV_GR52_RESOLVE_BOUNDARY GTAV_FLUSH_NEW_FB GTAV_FLUSH_EVERY_DRAW GTAV_FLUSH_EVERY_RESOLVE
 case "$mode" in
   control) ;;
   guest64) export GTAV_GR52_GUEST64=1 ;;
   boundary|boundary-depth) export GTAV_GR52_RESOLVE_BOUNDARY=1 ;;
+  boundary-strip) export GTAV_GR52_RESOLVE_BOUNDARY=1 GTAV_GR52_STRIP=1 ;;
   boundary-cache) export GTAV_GR52_RESOLVE_BOUNDARY=1 GTAV_GR52_SCENE_CACHE=1 ;;
   boundary-batch) export GTAV_GR52_RESOLVE_BOUNDARY=1 GTAV_GR52_BATCH_RESOLVES=1 ;;
   guest64-boundary) export GTAV_GR52_GUEST64=1 GTAV_GR52_RESOLVE_BOUNDARY=1 ;;
@@ -20,7 +21,7 @@ case "$mode" in
   serial) export GTAV_GR52_SERIAL_DRAW=1 ;;
   snapshot) export GTAV_GR52_SNAPSHOT_SETS=1 ;;
   both) export GTAV_GR52_SERIAL_DRAW=1 GTAV_GR52_SNAPSHOT_SETS=1 ;;
-  *) echo "Usage: $0 [control|guest64|boundary|boundary-cache|boundary-depth|boundary-batch|guest64-boundary|single|single-transfer|pitch|transfer|snapshot|serial|both]" >&2; exit 2 ;;
+  *) echo "Usage: $0 [control|guest64|boundary|boundary-strip|boundary-cache|boundary-depth|boundary-batch|guest64-boundary|single|single-transfer|pitch|transfer|snapshot|serial|both]" >&2; exit 2 ;;
 esac
 BASE=/storage/roms/gtav
 CAND=$BASE/runtime_candidate27
@@ -63,6 +64,7 @@ E=$RUN.err
 echo "mode=$mode spirv=$SPIRV log=$F stderr=$E"
 mkdir -p "$CAND/logs" || exit 1
 shot=0
+if [ "$mode" = boundary-strip ]; then shot=1; fi  # backend captures the matching frame
 setsid ./gtav_fast_candidate --game_data_root=$BASE/data/game --update_data_root=$BASE/data/update \
   --user_data_root=$USER --gpu_plugin=xenos --headless=true --gtav_native=on \
   --gpu_skip_rendering=true --vulkan_skip_rendering_small_shared_memory=true \
