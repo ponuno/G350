@@ -6833,6 +6833,34 @@ struct Backend::Impl {
       draws_this_frame++;
       DrawInstanced(list, draw_count, 1, d.start - snap_first, 0);
     }
+    // Strip frames bypass the full dump. The fetch cache retains global indices
+    // while sc holds the exact indices copied to this draw's shared constants.
+    if (strip.active && strip.draws.size() < (4u << 20)) {
+      strip.draws += fmt::format("draw={} vs={:016X} ps={:016X} prim={} count={} addr={} ring={} "
+                                 "mask={:04X} dc={:08X} mode={:08X} vp={},{},{},{} clip={},{},{},{}",
+                                 draws_this_frame, d.vs_hash, d.ps_hash, d.primitive, d.count, addr, ring_mode,
+                                 regs::Read(r, regs::RB_COLOR_MASK), regs::Read(r, regs::RB_DEPTHCONTROL),
+                                 regs::Read(r, regs::PA_SU_SC_MODE_CNTL), vp.x, vp.y, vp.width, vp.height,
+                                 scissor.left, scissor.top, scissor.right, scissor.bottom);
+      for (uint32_t i = 0; i < count; ++i) {
+        if (color[i]) strip.draws += fmt::format(" rt{}={:03X}/{}/g{}", i,
+            uint32_t(regs::Color(r, int(i)).base), color[i]->descriptor, color[i]->generation);
+      }
+      for (uint32_t slot = 0; slot < 32; ++slot) {
+        uint32_t words[6];
+        for (unsigned j = 0; j < 6; ++j) words[j] = be32(fetch + slot * 24 + j * 4);
+        if ((words[0] & 3) != 2) continue;
+        strip.draws += fmt::format(" s{}={:08X}", slot, FetchBaseAddress(words) & 0x1FFFFFFF);
+        bool assigned = false;
+        for (uint32_t i = slot; i < 96; i += 32) {
+          if (fetch_cache.sc[i] < kFirstTextureDescriptor) continue;
+          strip.draws += fmt::format("/{}>{}", fetch_cache.sc[i], sc[i]);
+          assigned = true;
+        }
+        if (!assigned) strip.draws += "/null";
+      }
+      strip.draws += "\n";
+    }
     previous_vs = d.vs_hash;
     previous_ps = d.ps_hash;
     // GTAV_FLUSH_EVERY_DRAW=1: end+submit+wait after every draw and log it, so the last logged draw
@@ -7817,7 +7845,7 @@ struct Backend::Impl {
     bool active = false, taken = false, pending = false;
     std::unique_ptr<RenderBuffer> buffer;
     StripImage pair[2]{};
-    std::string dir, index, label;
+    std::string dir, index, label, draws;
     std::vector<uint8_t> rgb;
     uint32_t count = 0;
   } strip;
@@ -7827,7 +7855,9 @@ struct Backend::Impl {
     if (!resolve_boundary || strip.taken || dumping || guest < 1856 ||
         !std::getenv("GTAV_GR52_STRIP")) return;
     strip.taken = true;
-    strip.dir = LogPath(fmt::format("gr52_strip/frame_{}", guest));
+    const char* group = guest64 ? "gr52_strip64" :
+                        std::getenv("PLUME_GR52_ONE_VIEWPORT") ? "gr52_strip_vp" : "gr52_strip";
+    strip.dir = LogPath(fmt::format("{}/frame_{}", group, guest));
     std::error_code ec;
     std::filesystem::create_directories(strip.dir, ec);
     if (!ec) strip.buffer = device->createBuffer(RenderBufferDesc::ReadbackBuffer(ResolveStrip::Capacity));
@@ -7935,6 +7965,9 @@ struct Backend::Impl {
       const bool ok = std::fwrite(data, 1, size, fp) == size;
       return std::fclose(fp) == 0 && ok;
     };
+    const bool draws_ok = save("/draws.txt", strip.draws.data(), strip.draws.size());
+    if (!draws_ok) REXLOG_WARN("[gr52-strip] failed writing draws.txt");
+    std::string().swap(strip.draws);
     const bool index_ok = save("/index.txt", strip.index.data(), strip.index.size());
     const bool ppm_ok = strip.count && save("/pairs.ppm", strip.rgb.data(), strip.rgb.size(), true);
     REXLOG_INFO("[gr52-strip] pairs={} index_ok={} ppm_ok={} dir={}", strip.count, index_ok, ppm_ok, strip.dir);
@@ -8337,9 +8370,9 @@ struct Backend::Impl {
     rtrace("post-branch");
     if (strip.active && !depth_resolve && !in_pass && !src->msaa && !rc.dest_level && !rc.dest_face) {
       QueueStrip(list, *src, dst, fmt::format(
-          "draws={} rt={} edram={:03X} slot={} -> {:08X} slot={} front={} rect={},{}-{},{} at={},{}",
+          "draws={} rt={} edram={:03X} slot={} -> {:08X} slot={} front={} rect={},{}-{},{} at={},{} gen={}",
           draws_this_frame, source, uint32_t(regs::Color(r, int(source)).base), src->descriptor, base,
-          dst.descriptor, rc.dest_texture == f.front_buffer, x1, y1, x2, y2, px, py));
+          dst.descriptor, rc.dest_texture == f.front_buffer, x1, y1, x2, y2, px, py, src->generation));
     }
     if (writeback_resolves && !depth_resolve) QueueWriteback(list, dst, base);
     if (dumping) {

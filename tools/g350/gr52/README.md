@@ -6,6 +6,40 @@ guest frame 1402. Frame 1403 completed 13 shader draws before the crash.
 The backend counter increments at entry to Execute, whereas rtrace uses the
 guest frame index. In this run backend 1404 corresponds to guest 1403.
 
+## Follow the sampled surfaces after PR 8
+
+The 1856 capture on GR52 had 62 pairs. Pairs 06–13 showed zero sampled
+RGB in the four G-buffer targets. Pairs 39 and 40 showed a horizon-like
+gradient in EDRAM 2D0, resolved to 06AA0000 (slot 181). Pair 41 wrote a
+uniform rectangle into that target. The last source preview (61) matched
+37 byte-for-byte, and the renderer selected the live front buffer. These
+are downsampled previews. Adjacent pairs can be unrelated passes.
+
+Refresh patches/plume/plume_vulkan.cpp in thirdparty/plume as below, then
+rebuild and deploy the binary and runner. Keep the 64-slot external corpus.
+Test one change per launch.
+
+1. `sh run_gr52_evicttest.sh boundary-strip64` combines the working boundary
+   with guest64. The previous guest64-only run failed before capture.
+   Collect `logs/gr52_strip64/` under runtime_candidate27, including shots.
+2. If the scene remains missing, `sh run_gr52_evicttest.sh boundary-strip-vp`
+   keeps original guest indices and forces one Vulkan viewport/scissor for
+   both pipeline creation and dynamic state. The guest repeats the same
+   viewport for each MRT. The attachment count stays unchanged. Collect
+   `logs/gr52_strip_vp/`. Check stderr for `[gr52-vp]` in both runs. Without
+   multiViewport enabled, Vulkan requires one viewport and scissor.
+3. `boundary-strip` still uses the original settings and now logs bindings.
+
+Every strip includes draws.txt, limited to about 4 MiB. Match the cumulative
+draw number with index.txt, and match target slots **and generations**.
+For example, rt1=300/69/g9 identifies EDRAM base, global slot and allocation
+generation. s0=06AA0000/181>4 means fetch 0 names that guest address, the
+backend selected global slot 181 and uploaded index 4. /null means no
+non-reserved descriptor for that fetch. A configured fetch need not be
+sampled by the shader. Compare the draws just before each changed surface,
+including mask, depth control, viewport, clip rectangle and shader hashes.
+Pair numbers and slot allocations can vary across launches.
+
 ## Locate the first black surface on 100c9ed
 
 Cache, depth and batch variants all reached 1856 with a similar small
