@@ -411,3 +411,25 @@ the picture fails to appear. No game settings are changed.
 This checks the display session independently of Vulkan. The HDR runner
 still suppresses swapchain presentation with GTAV_NATIVE_OFFSCREEN_CAPTURE.
 A successful still image does not establish live presentation.
+
+## Direct Wayland on Arch-R
+
+Keep hdr_detail.spv and skip_772.spv beside the runner. From SSH run
+`sh run_gr52_evicttest.sh direct` with ES on workspace 1. This keeps the
+SDK headless while the native Vulkan window presents. The runner moves
+only its GTA V window to gr52-game, focuses it and enables fullscreen.
+It waits for game exit. Ctrl+C requests termination. On exit it returns
+to workspace 1 if gr52-game still has focus. The input_hold script remains
+enabled for comparable runs. Check temperatures during the test.
+
+Compare with `sh run_gr52_evicttest.sh direct-fast` in a separate run.
+This enables existing transfer copies where compatible and groups adjacent
+shader resolves without intervening guest draws. Keep the baseline if
+images regress or the driver faults. No speedup is assumed.
+
+Both modes work with the PR 14 candidate. Rebuild and deploy gtav_fast
+for optional [gr52-time] lines in the game log. Compare matching world
+frames across runs using FPS, [gr52-scene] and the 30-frame mean fence
+wait and split count. Wait time includes queued work and submitter delays.
+It overlaps existing resolve timing and does not measure recoverable
+synchronization overhead alone. The final frame fence is excluded.

@@ -706,7 +706,12 @@ class Renderer {
         // renderer into a zombie (swap waits timing out, the guest running ahead, then a crash).
         // Wait bounded, log and stop flushing this frame instead.
         const uint64_t timeout_s = boundary ? 15 : 2;
+        const auto start = gr52_timing_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         const bool done = queue_cmd_->waitForCommandFenceTimeout(fence, timeout_s * 1000000000ull);
+        if (gr52_timing_) {
+          gr52_wait_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+          ++gr52_segments_;
+        }
         if (done) queue_cmd_->resetCommandFence(fence);
         if (!done) {
           REXLOG_ERROR("[native] flush segment unfinished after {} s, device_lost={} last draw: {}",
@@ -1254,6 +1259,10 @@ class Renderer {
   std::atomic<bool> present_in_flight_{false}, present_failed_{false};
   // A flush segment's fence failed to signal within the bounded wait: stop flushing (submitting
   // more segments) for the rest of the frame, and clear at the next Present.
+  // Same render thread as Execute. Includes submitter wakeup and queued GPU work.
+  bool gr52_timing_ = std::getenv("GTAV_GR52_TIMING") != nullptr;
+  double gr52_wait_ms_ = 0;
+  unsigned gr52_segments_ = 0, gr52_frames_ = 0;
   std::atomic<bool> flush_broken_{false};
   std::atomic<uint64_t> present_start_ns_{0}, present_retry_ns_{0};
 
@@ -1511,6 +1520,12 @@ class Renderer {
         RecreateDevice("stuck replay thread", true);
         return false;  // the frame's list was never completed: drop it and continue with the new device
       }
+    }
+    if (gr52_timing_ && ++gr52_frames_ == 30) {
+      REXLOG_INFO("[gr52-time] guest={} frames=30 splits/frame={:.1f} fence_ms/frame={:.2f}",
+                  frame.index, gr52_segments_ / 30.0, gr52_wait_ms_ / 30.0);
+      gr52_frames_ = gr52_segments_ = 0;
+      gr52_wait_ms_ = 0;
     }
     // The frame's rendering goes to the GPU now, in a command buffer of its own; only the copy
     // into the window waits for a drawable. As one submission, the whole frame waited for the
